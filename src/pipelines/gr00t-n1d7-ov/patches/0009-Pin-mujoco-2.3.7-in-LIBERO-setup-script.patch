@@ -1,0 +1,24 @@
+From 140d122661ef8e599db8eac9f7fe8f40c9a03963 Mon Sep 17 00:00:00 2001
+From: John Feng <john.feng@intel.com>
+Date: Tue, 1 Dec 2026 03:10:28 +0800
+Subject: [PATCH] Pin mujoco==2.3.7 in LIBERO setup script
+
+---
+ gr00t/eval/sim/LIBERO/setup_libero.sh | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/gr00t/eval/sim/LIBERO/setup_libero.sh b/gr00t/eval/sim/LIBERO/setup_libero.sh
+index 7a2ee46..c5bca0e 100644
+--- a/gr00t/eval/sim/LIBERO/setup_libero.sh
++++ b/gr00t/eval/sim/LIBERO/setup_libero.sh
+@@ -23,6 +23,7 @@ uv pip install --editable $PROJECT_REPO --no-deps
+ uv pip install torch==2.5.1 torchvision==0.20.1 pydantic av tianshou==0.5.1 tyro pandas dm_tree einops==0.8.1 albumentations==1.4.18 zmq
+ uv pip install transformers==4.57.3 msgpack==1.1.0 msgpack-numpy==0.4.8 gymnasium==0.29.1
+ uv pip install numpy==1.26.4
++uv pip install mujoco==2.3.7
+ 
+ uv pip install --editable "$PROJECT_REPO" --no-deps
+ 
+-- 
+2.43.0
+
