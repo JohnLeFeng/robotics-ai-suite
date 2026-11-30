@@ -1,0 +1,293 @@
+From 71ffca285f90a2fad3fb0c0ebf2499a0c051f0e8 Mon Sep 17 00:00:00 2001
+From: John Feng <john.feng@intel.com>
+Date: Tue, 1 Dec 2026 03:10:28 +0800
+Subject: [PATCH] Add --dataset-path and --verify-pytorch options to OV
+ inference scripts
+
+---
+ scripts/deployment/run_base_ov_inference.py   | 163 ++++++++++++++++--
+ .../run_base_single_ov_inference.py           |  49 +++++-
+ 2 files changed, 193 insertions(+), 19 deletions(-)
+
+diff --git a/scripts/deployment/run_base_ov_inference.py b/scripts/deployment/run_base_ov_inference.py
+index 675d81c..864fb30 100644
+--- a/scripts/deployment/run_base_ov_inference.py
++++ b/scripts/deployment/run_base_ov_inference.py
+@@ -79,6 +79,92 @@ def _run_policy_get_action(policy: Gr00tPolicy, observation: dict, diffusion_see
+             return policy.get_action(observation)
+ 
+ 
++def _run_policy_get_action_with_raw_capture(
++    policy: Gr00tPolicy, observation: dict, diffusion_seed: int
++) -> tuple[dict[str, np.ndarray], np.ndarray]:
++    captured_raw: list[np.ndarray] = []
++    orig_get_action = policy.model.get_action
++
++    def _wrapped_get_action(inputs: dict, options=None):
++        out = orig_get_action(inputs, options=options)
++        if "action_pred" in out:
++            captured_raw.append(out["action_pred"].detach().float().cpu().numpy())
++        return out
++
++    policy.model.get_action = _wrapped_get_action
++    try:
++        decoded_action, _ = _run_policy_get_action(policy, observation, diffusion_seed=diffusion_seed)
++    finally:
++        policy.model.get_action = orig_get_action
++
++    if not captured_raw:
++        raise RuntimeError("Failed to capture raw action_pred from policy.model.get_action")
++    return decoded_action, captured_raw[-1]
++
++
++def _compare_action_tensors(reference: np.ndarray, candidate: np.ndarray) -> dict[str, float]:
++    reference_tensor = torch.from_numpy(reference).float().flatten()
++    candidate_tensor = torch.from_numpy(candidate).float().flatten()
++
++    cosine = torch.nn.functional.cosine_similarity(
++        reference_tensor.unsqueeze(0), candidate_tensor.unsqueeze(0)
++    ).item()
++    mae = torch.mean(torch.abs(reference_tensor - candidate_tensor)).item()
++    mse = torch.mean((reference_tensor - candidate_tensor) ** 2).item()
++    max_abs = torch.max(torch.abs(reference_tensor - candidate_tensor)).item()
++    return {
++        "cosine": cosine,
++        "mae": mae,
++        "mse": mse,
++        "max_abs": max_abs,
++    }
++
++
++def _log_metrics(label: str, metrics: dict[str, float]) -> None:
++    logger.info(
++        "  %s: cosine=%.6f mae=%.6f mse=%.6f max_abs=%.6f",
++        label,
++        metrics["cosine"],
++        metrics["mae"],
++        metrics["mse"],
++        metrics["max_abs"],
++    )
++
++
++def _verify_separate_ov_against_pytorch(
++    policy: Gr00tPolicy,
++    pytorch_raw_action: np.ndarray,
++    ov_raw_action: np.ndarray,
++) -> None:
++    logger.info("\n[Verify] Comparing separate-OV output against PyTorch model output...")
++    if pytorch_raw_action.shape != ov_raw_action.shape:
++        raise ValueError(
++            f"PyTorch action shape {pytorch_raw_action.shape} does not match OV output shape {ov_raw_action.shape}"
++        )
++
++    full_metrics = _compare_action_tensors(pytorch_raw_action, ov_raw_action)
++    _log_metrics("Raw action_pred", full_metrics)
++
++    embodiment_key = policy.embodiment_tag.value
++    actual_action_dim = policy.processor.state_action_processor.get_action_dim(embodiment_key)
++    pytorch_trimmed = pytorch_raw_action[..., :actual_action_dim]
++    ov_trimmed = ov_raw_action[..., :actual_action_dim]
++    trimmed_metrics = _compare_action_tensors(pytorch_trimmed, ov_trimmed)
++    _log_metrics("Trimmed action_pred", trimmed_metrics)
++
++    padded_action_dim = pytorch_raw_action.shape[-1] - actual_action_dim
++    logger.info("  Active action dim: %d / %d", actual_action_dim, pytorch_raw_action.shape[-1])
++    if padded_action_dim > 0:
++        pytorch_padded = pytorch_raw_action[..., actual_action_dim:]
++        ov_padded = ov_raw_action[..., actual_action_dim:]
++        padded_metrics = _compare_action_tensors(pytorch_padded, ov_padded)
++        _log_metrics("Padded tail only", padded_metrics)
++        logger.info(
++            "  Raw cosine includes %d inactive padded channels; trimmed cosine is the serving metric",
++            padded_action_dim,
++        )
++
++
+ def load_modality_configs_from_checkpoint(
+     model_path: str | None,
+     embodiment_tag: str,
+@@ -301,10 +387,34 @@ def build_parser() -> argparse.ArgumentParser:
+         default=None,
+         help="Path to PyTorch checkpoint. If omitted, load config from --ov-model-dir/config.",
+     )
++    parser.add_argument(
++        "--dataset-path",
++        type=str,
++        default=None,
++        help="Optional path to a LeRobot dataset (e.g. demo_data/libero_demo) to evaluate on a real sample instead of dummy input",
++    )
++    parser.add_argument(
++        "--traj-idx",
++        type=int,
++        default=0,
++        help="Trajectory index to load when --dataset-path is provided (default: 0)",
++    )
++    parser.add_argument(
++        "--video-backend",
++        type=str,
++        default="torchcodec",
++        choices=["decord", "torchvision_av", "torchcodec"],
++        help="Video decoding backend when --dataset-path is provided (default: torchcodec)",
++    )
+     parser.add_argument("--ov-model-dir", type=str, required=True, help="Directory containing OpenVINO IR models")
+     parser.add_argument("--embodiment-tag", type=str, default="REAL_G1", help="Embodiment tag")
+     parser.add_argument("--num-samples", type=int, default=10, help="Number of inference iterations")
+     parser.add_argument("--num-warmup", type=int, default=5, help="Number of warmup iterations")
++    parser.add_argument(
++        "--verify-pytorch",
++        action="store_true",
++        help="Run one extra comparison between separate-OV output and the original PyTorch model output",
++    )
+     parser.add_argument(
+         "--device", type=str, default="CPU", choices=["CPU", "GPU", "NPU", "AUTO"], help="OpenVINO device"
+     )
+@@ -383,6 +493,7 @@ def main() -> None:
+     logger.info(f"Num samples: {args.num_samples}")
+     logger.info(f"Num warmup: {args.num_warmup}")
+     logger.info(f"Torch threads: {torch.get_num_threads()}")
++    logger.info(f"Verify PyTorch: {args.verify_pytorch}")
+     logger.info(f"Language: {args.language}")
+     logger.info(f"Image size: {args.image_size}")
+     logger.info(f"Input seed: {args.input_seed}")
+@@ -426,23 +537,36 @@ def main() -> None:
+     logger.info("  Loading model from: %s", policy_model_path)
+     if skip_weights:
+         logger.info("  Mode: config-only (no PyTorch weights, OpenVINO-only inference)")
++        if args.verify_pytorch:
++            raise ValueError("--verify-pytorch requires --model-path with PyTorch weights; it cannot run in config-only mode")
+         policy = _load_policy_config_only(policy_model_path, embodiment_tag)
+     else:
+         policy = Gr00tPolicy(model_path=policy_model_path, embodiment_tag=embodiment_tag, device="cpu", enable_ov=True)
+     logger.info("Policy loaded (config + processor)")
+ 
+-    logger.info("\n[Step 3] Setting up OpenVINO models...")
+-    _setup_openvino_policy(args, policy)
++    if args.dataset_path:
++        logger.info("\n[Step 3] Loading real observation from dataset: %s (traj_idx=%d)...", args.dataset_path, args.traj_idx)
++        from export_ov_n1d7 import prepare_observation
++        from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
+ 
+-    logger.info("\n[Step 4] Creating dummy observation...")
+-    observation = create_dummy_observation(
+-        modality_configs,
+-        state_dims,
+-        language_instruction=args.language,
+-        image_size=tuple(args.image_size),
+-        input_seed=args.input_seed,
+-    )
+-    logger.info("  Dummy observation created")
++        dataset = LeRobotEpisodeLoader(
++            dataset_path=args.dataset_path,
++            modality_configs=policy.get_modality_config(),
++            video_backend=args.video_backend,
++            video_backend_kwargs=None,
++        )
++        observation = prepare_observation(policy, dataset, traj_idx=args.traj_idx)
++        logger.info("  Real dataset observation loaded")
++    else:
++        logger.info("\n[Step 3] Creating dummy observation...")
++        observation = create_dummy_observation(
++            modality_configs,
++            state_dims,
++            language_instruction=args.language,
++            image_size=tuple(args.image_size),
++            input_seed=args.input_seed,
++        )
++        logger.info("  Dummy observation created")
+     for modality, data in observation.items():
+         if isinstance(data, dict):
+             for key, val in data.items():
+@@ -451,6 +575,23 @@ def main() -> None:
+                 else:
+                     logger.info(f"    {modality}.{key}: {type(val).__name__}")
+ 
++    verify_seed = args.diffusion_seed if args.diffusion_seed is not None else 0
++    pytorch_raw_action = None
++    if args.verify_pytorch:
++        logger.info("\n[Step 3b] Capturing PyTorch reference output before OpenVINO swap (diffusion_seed=%d)...", verify_seed)
++        _, pytorch_raw_action = _run_policy_get_action_with_raw_capture(
++            policy, observation, diffusion_seed=verify_seed
++        )
++
++    logger.info("\n[Step 4] Setting up OpenVINO models...")
++    _setup_openvino_policy(args, policy)
++
++    if args.verify_pytorch and pytorch_raw_action is not None:
++        _, ov_raw_action = _run_policy_get_action_with_raw_capture(
++            policy, observation, diffusion_seed=verify_seed
++        )
++        _verify_separate_ov_against_pytorch(policy, pytorch_raw_action, ov_raw_action)
++
+     logger.info(f"\n[Step 5] Warmup ({args.num_warmup} iterations)...")
+     for i in range(args.num_warmup):
+         start = time.time()
+diff --git a/scripts/deployment/run_base_single_ov_inference.py b/scripts/deployment/run_base_single_ov_inference.py
+index a5bbf5f..13a99f0 100644
+--- a/scripts/deployment/run_base_single_ov_inference.py
++++ b/scripts/deployment/run_base_single_ov_inference.py
+@@ -690,6 +690,25 @@ def build_parser() -> argparse.ArgumentParser:
+         default=None,
+         help="Path to PyTorch checkpoint. If omitted, load config from --ov-model-dir/config.",
+     )
++    parser.add_argument(
++        "--dataset-path",
++        type=str,
++        default=None,
++        help="Optional path to a LeRobot dataset (e.g. demo_data/libero_demo) to evaluate on a real sample instead of dummy input",
++    )
++    parser.add_argument(
++        "--traj-idx",
++        type=int,
++        default=0,
++        help="Trajectory index to load when --dataset-path is provided (default: 0)",
++    )
++    parser.add_argument(
++        "--video-backend",
++        type=str,
++        default="torchcodec",
++        choices=["decord", "torchvision_av", "torchcodec"],
++        help="Video decoding backend when --dataset-path is provided (default: torchcodec)",
++    )
+     parser.add_argument(
+         "--ov-model-dir",
+         type=str,
+@@ -825,14 +844,28 @@ def main() -> None:
+     ov_model = core.read_model(ov_model_xml)
+     logger.info("Read single OV model with %d inputs and %d outputs", len(ov_model.inputs), len(ov_model.outputs))
+ 
+-    logger.info("\n[Step 4] Creating dummy observation...")
+-    observation = create_dummy_observation(
+-        policy,
+-        language_instruction=args.language,
+-        image_size=tuple(args.image_size),
+-        input_seed=args.input_seed,
+-    )
+-    logger.info("  Dummy observation created")
++    if args.dataset_path:
++        logger.info("\n[Step 4] Loading real observation from dataset: %s (traj_idx=%d)...", args.dataset_path, args.traj_idx)
++        from export_ov_n1d7 import prepare_observation
++        from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
++
++        dataset = LeRobotEpisodeLoader(
++            dataset_path=args.dataset_path,
++            modality_configs=policy.get_modality_config(),
++            video_backend=args.video_backend,
++            video_backend_kwargs=None,
++        )
++        observation = prepare_observation(policy, dataset, traj_idx=args.traj_idx)
++        logger.info("  Real dataset observation loaded")
++    else:
++        logger.info("\n[Step 4] Creating dummy observation...")
++        observation = create_dummy_observation(
++            policy,
++            language_instruction=args.language,
++            image_size=tuple(args.image_size),
++            input_seed=args.input_seed,
++        )
++        logger.info("  Dummy observation created")
+     for modality, data in observation.items():
+         if isinstance(data, dict):
+             for key, value in data.items():
+-- 
+2.43.0
+
