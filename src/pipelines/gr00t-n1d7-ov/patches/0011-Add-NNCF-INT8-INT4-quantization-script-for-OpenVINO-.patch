@@ -1,0 +1,843 @@
+From f9c1a6499f07234d4732529580b73df13d326165 Mon Sep 17 00:00:00 2001
+From: John Feng <john.feng@intel.com>
+Date: Tue, 1 Dec 2026 03:16:03 +0800
+Subject: [PATCH] Add NNCF INT8/INT4 quantization script for OpenVINO N1.7
+ models
+
+---
+ scripts/deployment/quantize_ov_n1d7.py | 823 +++++++++++++++++++++++++
+ 1 file changed, 823 insertions(+)
+ create mode 100644 scripts/deployment/quantize_ov_n1d7.py
+
+diff --git a/scripts/deployment/quantize_ov_n1d7.py b/scripts/deployment/quantize_ov_n1d7.py
+new file mode 100644
+index 0000000..0cf93b7
+--- /dev/null
++++ b/scripts/deployment/quantize_ov_n1d7.py
+@@ -0,0 +1,823 @@
++#!/usr/bin/env python3
++# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
++# SPDX-License-Identifier: Apache-2.0
++
++"""Quantize (weight-compress) GR00T N1.7 OpenVINO IR models to INT8 and/or INT4 using NNCF.
++
++Supports both OpenVINO export layouts:
++  1. Separate (split-component) OV directory exported by `export_ov_n1d7.py` or `export_ov_n1d7_all_onnx.py`
++     - Produces `<component>_fp16_int8.xml/.bin` or `<component>_fp16_int4.xml/.bin`, matching the
++       filename conventions auto-detected by `ov_n1d7_forward.py` and `run_base_ov_inference.py`.
++  2. Single (merged) OV directory exported by `export_ov_n1d7_single_ov.py` or `export_ov_n1d7_single_onnx_ov.py`
++     - Produces a single compressed `<model>_int8.xml/.bin` or `<model>_int4.xml/.bin` per output directory,
++       matching `run_base_single_ov_inference.py` and `run_gr00t_server.py --enable-ov`.
++
++Usage examples:
++    # 1. Quantize Single-OV FP16 model to INT8 and INT4 (creates two output dirs)
++    python scripts/deployment/quantize_ov_n1d7.py \
++        --input-dir ~/openvino_models/libero_single_direct_ov_optimal \
++        --output-dir ~/openvino_models/libero_single_direct_ov_optimal \
++        --precision both \
++        --verify
++
++    # 2. Quantize Single-OV FP16 model to INT8 only
++    python scripts/deployment/quantize_ov_n1d7.py \
++        --input-dir ~/openvino_models/libero_single_direct_ov_optimal \
++        --output-dir ~/openvino_models/libero_single_int8 \
++        --precision int8 \
++        --verify
++
++    # 3. Quantize Separate-OV (split-component) FP16 models to INT4
++    python scripts/deployment/quantize_ov_n1d7.py \
++        --input-dir ~/openvino_models/libero_full_direct_optimal \
++        --output-dir ~/openvino_models/libero_full_int4 \
++        --precision int4 \
++        --group-size 128 \
++        --ratio 1.0 \
++        --verify
++
++    # 4. Selective component quantization in Separate-OV mode
++    #    (e.g., compress only LLM and Fused DiT to INT4, keep ViT/State Encoder in FP16)
++    python scripts/deployment/quantize_ov_n1d7.py \
++        --input-dir ~/openvino_models/libero_full_direct_optimal \
++        --output-dir ~/openvino_models/libero_full_mixed_int4 \
++        --precision int4 \
++        --components llm dit_fused \
++        --verify
++"""
++
++from __future__ import annotations
++
++import argparse
++from datetime import datetime, timezone
++import json
++import logging
++from pathlib import Path
++import shutil
++import time
++from typing import Any
++
++import numpy as np
++import openvino as ov
++import torch
++
++
++logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
++logger = logging.getLogger(__name__)
++
++KNOWN_SEPARATE_COMPONENTS = (
++    "vit",
++    "llm",
++    "vl_self_attention",
++    "state_encoder",
++    "dit_fused",
++    "action_encoder",
++    "dit",
++    "action_decoder",
++)
++
++SOURCE_PRECISION_SUFFIXES = ("fp16", "fp32")
++
++
++def _import_nncf():
++    try:
++        import nncf
++        from nncf import CompressWeightsMode, compress_weights
++
++        return nncf, compress_weights, CompressWeightsMode
++    except ImportError as exc:
++        raise ImportError(
++            "NNCF is required for OpenVINO weight compression. "
++            "Install it with `pip install nncf` or run with `uv run --with nncf ...`."
++        ) from exc
++
++
++def detect_layout(input_dir: Path, requested_layout: str = "auto") -> str:
++    """Detect whether input_dir contains separate component IRs or a single merged IR."""
++    if requested_layout in ("separate", "single"):
++        return requested_layout
++
++    xml_files = sorted(input_dir.glob("*.xml"))
++    if not xml_files:
++        raise FileNotFoundError(f"No OpenVINO .xml files found in {input_dir}")
++
++    for comp in KNOWN_SEPARATE_COMPONENTS:
++        for suffix in SOURCE_PRECISION_SUFFIXES:
++            if (input_dir / f"{comp}_{suffix}.xml").exists():
++                return "separate"
++
++    if len(xml_files) == 1:
++        return "single"
++
++    raise ValueError(
++        f"Could not auto-detect layout for {input_dir} (found {[p.name for p in xml_files]}). "
++        "Pass --layout separate or --layout single explicitly."
++    )
++
++
++def discover_separate_components(input_dir: Path) -> tuple[str, list[tuple[str, Path]]]:
++    """Return (source_suffix, [(component_name, xml_path), ...]) for separate-component directory."""
++    detected_suffix: str | None = None
++    for suffix in SOURCE_PRECISION_SUFFIXES:
++        if (input_dir / f"vit_{suffix}.xml").exists():
++            detected_suffix = suffix
++            break
++
++    if detected_suffix is None:
++        for suffix in SOURCE_PRECISION_SUFFIXES:
++            if any((input_dir / f"{comp}_{suffix}.xml").exists() for comp in KNOWN_SEPARATE_COMPONENTS):
++                detected_suffix = suffix
++                break
++
++    if detected_suffix is None:
++        raise FileNotFoundError(
++            f"No known separate component XML files (*_fp16.xml or *_fp32.xml) found in {input_dir}"
++        )
++
++    found: list[tuple[str, Path]] = []
++    for comp in KNOWN_SEPARATE_COMPONENTS:
++        candidate = input_dir / f"{comp}_{detected_suffix}.xml"
++        if candidate.exists():
++            found.append((comp, candidate))
++
++    return detected_suffix, found
++
++
++def resolve_single_xml(input_dir: Path) -> Path:
++    """Locate the single OpenVINO XML file in a single-OV directory."""
++    xml_files = sorted(input_dir.glob("*.xml"))
++    if not xml_files:
++        raise FileNotFoundError(f"No XML model found in {input_dir}")
++    if len(xml_files) > 1:
++        names = [p.name for p in xml_files]
++        raise ValueError(
++            f"Multiple XML models found in single-OV directory {input_dir}: {names}. "
++            "Expected exactly one XML file."
++        )
++    return xml_files[0]
++
++
++def _resolve_nncf_mode(precision: str, CompressWeightsMode):
++    precision_lower = precision.lower()
++    mapping = {
++        "int8": ("int8", CompressWeightsMode.INT8_ASYM),
++        "int8_asym": ("int8", CompressWeightsMode.INT8_ASYM),
++        "int8_sym": ("int8", CompressWeightsMode.INT8_SYM),
++        "int4": ("int4", CompressWeightsMode.INT4_SYM),
++        "int4_sym": ("int4", CompressWeightsMode.INT4_SYM),
++        "int4_asym": ("int4", CompressWeightsMode.INT4_ASYM),
++    }
++    if precision_lower not in mapping:
++        raise ValueError(f"Unsupported precision mode: {precision}")
++    return mapping[precision_lower]
++
++
++def _resolve_backup_mode(backup_mode: str | None, CompressWeightsMode):
++    if backup_mode is None or backup_mode == "none":
++        return None
++    mapping = {
++        "int8_asym": CompressWeightsMode.INT8_ASYM,
++        "int8_sym": CompressWeightsMode.INT8_SYM,
++    }
++    return mapping[backup_mode.lower()]
++
++
++def _file_size_mb(path: Path) -> float:
++    if not path.exists():
++        return 0.0
++    return path.stat().st_size / (1024.0 * 1024.0)
++
++
++def _load_metadata_if_present(input_dir: Path) -> dict[str, Any]:
++    meta: dict[str, Any] = {}
++    for candidate in [
++        input_dir / "config" / "config.json",
++        input_dir / "config.json",
++    ]:
++        if candidate.exists():
++            try:
++                with open(candidate) as f:
++                    meta.update(json.load(f))
++                break
++            except Exception:
++                pass
++
++    for candidate in [
++        input_dir / "export_metadata.json",
++        *sorted(input_dir.glob("*_metadata.json")),
++    ]:
++        if candidate.exists():
++            try:
++                with open(candidate) as f:
++                    meta.update(json.load(f))
++                break
++            except Exception:
++                pass
++    return meta
++
++
++def _infer_dummy_shape(port, metadata: dict[str, Any]) -> list[int]:
++    pshape = port.get_partial_shape()
++    try:
++        name = port.get_node().get_friendly_name()
++    except RuntimeError:
++        name = ""
++    if not name or name.isdigit():
++        try:
++            name = port.get_any_name()
++        except RuntimeError:
++            name = ""
++    all_names = set()
++    try:
++        all_names.update(port.get_names())
++    except RuntimeError:
++        pass
++    if name:
++        all_names.add(name)
++
++    batch_size = int(metadata.get("batch_size", 1) or 1)
++    seq_len = int(
++        metadata.get("llm_static_seq_len")
++        or metadata.get("seq_len")
++        or metadata.get("llm_seq_len")
++        or metadata.get("vl_seq_len")
++        or 192
++    )
++    sa_seq_len = int(metadata.get("sa_seq_len") or 41)
++    action_horizon = int(metadata.get("action_horizon") or 40)
++    max_action_dim = int(metadata.get("max_action_dim") or 132)
++    max_state_dim = int(metadata.get("max_state_dim") or max_action_dim)
++    state_history_length = int(metadata.get("state_history_length") or 1)
++    backbone_embedding_dim = int(metadata.get("backbone_embedding_dim") or metadata.get("llm_hidden_size") or metadata.get("hidden_size") or 2048)
++    input_embedding_dim = int(metadata.get("input_embedding_dim") or 1536)
++
++    fixed_grid_thw = metadata.get("fixed_grid_thw")
++    if fixed_grid_thw:
++        num_patches = int(sum(int(g[0]) * int(g[1]) * int(g[2]) for g in fixed_grid_thw))
++    else:
++        num_patches = int(metadata.get("num_patches") or 512)
++
++    if any("pixel_values" in n for n in all_names):
++        return [num_patches * batch_size, 1536]
++    if any(n in ("input_ids", "attention_mask", "image_mask", "backbone_attention_mask", "visual_pos_masks") for n in all_names):
++        return [batch_size, seq_len]
++    if any(n == "position_ids" for n in all_names):
++        return [3, batch_size, seq_len]
++    if any(n in ("state", "x") for n in all_names):
++        return [batch_size, state_history_length, max_state_dim]
++    if any(n == "state_features" for n in all_names):
++        return [batch_size, state_history_length, input_embedding_dim]
++    if any(n in ("embodiment_id", "embodiment_id_tensor", "cat_ids") for n in all_names):
++        return [batch_size]
++    if any(n in ("actions", "actions_tensor") for n in all_names):
++        return [batch_size, action_horizon, max_action_dim]
++    if any("sa_embs" in n for n in all_names):
++        return [batch_size, sa_seq_len, input_embedding_dim]
++    if any(
++        ("vl_embs" in n or "inputs_embeds" in n or "hidden_states" in n or "deepstack_delta" in n)
++        for n in all_names
++    ):
++        return [batch_size, seq_len, backbone_embedding_dim]
++
++    dims: list[int] = []
++    rank = len(pshape)
++    for idx, dim in enumerate(pshape):
++        if dim.is_static:
++            dims.append(int(dim.get_length()))
++        elif idx == 0 and rank >= 1:
++            dims.append(batch_size)
++        elif idx == 1:
++            dims.append(seq_len)
++        else:
++            dims.append(backbone_embedding_dim)
++    return dims
++
++
++def _build_dummy_inputs_for_ov_model(
++    ov_model: ov.Model,
++    metadata: dict[str, Any],
++    seed: int = 42,
++) -> list[np.ndarray]:
++    rng = np.random.default_rng(seed)
++    inputs: list[np.ndarray] = []
++
++    for port in ov_model.inputs:
++        shape = _infer_dummy_shape(port, metadata)
++        el_type = port.get_element_type().get_type_name().lower()
++        try:
++            name = port.get_any_name()
++        except RuntimeError:
++            name = ""
++
++        if "bool" in el_type:
++            arr = np.ones(shape, dtype=np.bool_)
++        elif "i64" in el_type or "u64" in el_type:
++            if "mask" in name:
++                arr = np.ones(shape, dtype=np.int64)
++            elif "position_ids" in name:
++                seq = shape[-1] if shape else 1
++                arr = np.broadcast_to(np.arange(seq, dtype=np.int64), shape).copy()
++            else:
++                arr = np.zeros(shape, dtype=np.int64)
++        elif "i32" in el_type or "u32" in el_type:
++            arr = np.ones(shape, dtype=np.int32) if "mask" in name else np.zeros(shape, dtype=np.int32)
++        elif "f16" in el_type:
++            arr = (rng.standard_normal(shape) * 0.1).astype(np.float16)
++        else:
++            arr = (rng.standard_normal(shape) * 0.1).astype(np.float32)
++
++        inputs.append(arr)
++    return inputs
++
++
++def verify_ov_pair(
++    label: str,
++    ref_xml: Path,
++    quant_xml: Path,
++    metadata: dict[str, Any],
++    device: str = "CPU",
++    seed: int = 42,
++) -> dict[str, float]:
++    """Compare uncompressed OV model vs. weight-compressed OV model on identical inputs."""
++    core = ov.Core()
++    target_device = device.upper()
++    if target_device not in core.available_devices:
++        logger.warning("  Verify device %s unavailable, falling back to CPU", target_device)
++        target_device = "CPU"
++
++    ref_model = core.read_model(str(ref_xml))
++    quant_model = core.read_model(str(quant_xml))
++
++    dummy_inputs = _build_dummy_inputs_for_ov_model(ref_model, metadata, seed=seed)
++
++    ref_compiled = core.compile_model(ref_model, target_device)
++    quant_compiled = core.compile_model(quant_model, target_device)
++
++    ref_res = ref_compiled(dummy_inputs)
++    quant_res = quant_compiled(dummy_inputs)
++
++    ref_parts = [torch.tensor(ref_res[out]).float().flatten() for out in ref_compiled.outputs]
++    quant_parts = [torch.tensor(quant_res[out]).float().flatten() for out in quant_compiled.outputs]
++
++    ref_flat = torch.cat(ref_parts) if len(ref_parts) > 1 else ref_parts[0]
++    quant_flat = torch.cat(quant_parts) if len(quant_parts) > 1 else quant_parts[0]
++
++    cosine = torch.nn.functional.cosine_similarity(
++        ref_flat.unsqueeze(0), quant_flat.unsqueeze(0)
++    ).item()
++    mae = torch.mean(torch.abs(ref_flat - quant_flat)).item()
++    mse = torch.mean((ref_flat - quant_flat) ** 2).item()
++    max_abs = torch.max(torch.abs(ref_flat - quant_flat)).item()
++
++    logger.info(
++        "  [Verify %s] Quantized vs Source OV (%s): cosine=%.6f mae=%.6f mse=%.6f max_abs=%.6f",
++        label,
++        target_device,
++        cosine,
++        mae,
++        mse,
++        max_abs,
++    )
++    return {
++        "cosine": float(cosine),
++        "mae": float(mae),
++        "mse": float(mse),
++        "max_abs": float(max_abs),
++    }
++
++
++def compress_single_xml_file(
++    src_xml: Path,
++    dst_xml: Path,
++    nncf_mode,
++    short_tag: str,
++    group_size: int = 128,
++    ratio: float = 1.0,
++    all_layers: bool = False,
++    backup_mode=None,
++) -> dict[str, Any]:
++    """Read an OpenVINO XML model, apply NNCF weight compression, and save it."""
++    _, compress_weights, _ = _import_nncf()
++    core = ov.Core()
++
++    logger.info("  Reading model: %s", src_xml)
++    model = core.read_model(str(src_xml))
++
++    kwargs: dict[str, Any] = {"mode": nncf_mode}
++    if short_tag == "int4":
++        kwargs["group_size"] = group_size
++        kwargs["ratio"] = ratio
++        if all_layers:
++            kwargs["all_layers"] = True
++        if backup_mode is not None:
++            kwargs["backup_mode"] = backup_mode
++
++    logger.info(
++        "  Compressing weights with NNCF (mode=%s%s)...",
++        nncf_mode.name,
++        f", group_size={group_size}, ratio={ratio}, all_layers={all_layers}" if short_tag == "int4" else "",
++    )
++    t0 = time.perf_counter()
++    compressed_model = compress_weights(model, **kwargs)
++    elapsed = time.perf_counter() - t0
++
++    dst_xml.parent.mkdir(parents=True, exist_ok=True)
++    # Use compress_to_fp16=True so non-quantized floating-point weights remain in FP16
++    ov.save_model(compressed_model, str(dst_xml), compress_to_fp16=True)
++
++    src_bin_mb = _file_size_mb(src_xml.with_suffix(".bin"))
++    dst_bin_mb = _file_size_mb(dst_xml.with_suffix(".bin"))
++    compression_ratio = (src_bin_mb / dst_bin_mb) if dst_bin_mb > 0 else 1.0
++    logger.info(
++        "  Saved: %s (%.1f MB -> %.1f MB, %.2fx smaller, %.1fs)",
++        dst_xml.name,
++        src_bin_mb,
++        dst_bin_mb,
++        compression_ratio,
++        elapsed,
++    )
++    return {
++        "source_xml": src_xml.name,
++        "output_xml": dst_xml.name,
++        "nncf_mode": nncf_mode.name,
++        "source_bin_mb": round(src_bin_mb, 2),
++        "output_bin_mb": round(dst_bin_mb, 2),
++        "compression_ratio": round(compression_ratio, 2),
++        "compression_time_sec": round(elapsed, 2),
++    }
++
++
++def _copy_config_dir(input_dir: Path, output_dir: Path) -> None:
++    src_config = input_dir / "config"
++    if src_config.is_dir():
++        dst_config = output_dir / "config"
++        shutil.copytree(src_config, dst_config, dirs_exist_ok=True)
++        logger.info("  Copied config/ directory to %s", dst_config)
++
++
++def quantize_separate_pipeline(
++    input_dir: Path,
++    output_dir: Path,
++    precision_arg: str,
++    selected_components: list[str] | None,
++    group_size: int,
++    ratio: float,
++    all_layers: bool,
++    backup_mode_arg: str | None,
++    verify: bool,
++    verify_device: str,
++) -> dict[str, Any]:
++    """Quantize a split-component (separate) OpenVINO directory."""
++    _, _, CompressWeightsMode = _import_nncf()
++    short_tag, nncf_mode = _resolve_nncf_mode(precision_arg, CompressWeightsMode)
++    backup_mode = _resolve_backup_mode(backup_mode_arg, CompressWeightsMode)
++
++    src_suffix, components = discover_separate_components(input_dir)
++    # ov_n1d7_forward.py explicitly checks for vit_fp16_int8.xml and vit_fp16_int4.xml
++    target_suffix = f"fp16_{short_tag}"
++
++    available_names = [name for name, _ in components]
++    if selected_components:
++        unknown = [c for c in selected_components if c not in available_names]
++        if unknown:
++            raise ValueError(
++                f"Requested components {unknown} not found in {input_dir}. "
++                f"Available components: {available_names}"
++            )
++        quantize_set = set(selected_components)
++    else:
++        quantize_set = set(available_names)
++
++    logger.info("=" * 80)
++    logger.info("Quantizing Separate (Split-Component) OpenVINO Pipeline")
++    logger.info("=" * 80)
++    logger.info("  Input dir:        %s (detected suffix: %s)", input_dir, src_suffix)
++    logger.info("  Output dir:       %s (target suffix:   %s)", output_dir, target_suffix)
++    logger.info("  NNCF mode:        %s", nncf_mode.name)
++    logger.info("  Found components: %s", available_names)
++    logger.info("  To quantize:      %s", sorted(quantize_set))
++    if set(available_names) - quantize_set:
++        logger.info(
++            "  Keep unquantized: %s (copied with _%s suffix for loader compatibility)",
++            sorted(set(available_names) - quantize_set),
++            target_suffix,
++        )
++
++    output_dir.mkdir(parents=True, exist_ok=True)
++    metadata = _load_metadata_if_present(input_dir)
++
++    component_reports: dict[str, Any] = {}
++    total_src_mb = 0.0
++    total_dst_mb = 0.0
++
++    for comp_name, src_xml in components:
++        dst_xml = output_dir / f"{comp_name}_{target_suffix}.xml"
++        logger.info("\n[%s]", comp_name)
++        if comp_name in quantize_set:
++            report = compress_single_xml_file(
++                src_xml=src_xml,
++                dst_xml=dst_xml,
++                nncf_mode=nncf_mode,
++                short_tag=short_tag,
++                group_size=group_size,
++                ratio=ratio,
++                all_layers=all_layers,
++                backup_mode=backup_mode,
++            )
++            if verify:
++                report["verification"] = verify_ov_pair(
++                    label=comp_name,
++                    ref_xml=src_xml,
++                    quant_xml=dst_xml,
++                    metadata=metadata,
++                    device=verify_device,
++                )
++        else:
++            shutil.copy2(src_xml, dst_xml)
++            shutil.copy2(src_xml.with_suffix(".bin"), dst_xml.with_suffix(".bin"))
++            mb = _file_size_mb(dst_xml.with_suffix(".bin"))
++            logger.info("  Copied unquantized %s -> %s (%.1f MB)", src_xml.name, dst_xml.name, mb)
++            report = {
++                "source_xml": src_xml.name,
++                "output_xml": dst_xml.name,
++                "nncf_mode": "UNQUANTIZED_COPY",
++                "source_bin_mb": round(mb, 2),
++                "output_bin_mb": round(mb, 2),
++                "compression_ratio": 1.0,
++            }
++
++        total_src_mb += report["source_bin_mb"]
++        total_dst_mb += report["output_bin_mb"]
++        component_reports[comp_name] = report
++
++    _copy_config_dir(input_dir, output_dir)
++
++    updated_meta = dict(metadata)
++    updated_meta["source_precision"] = updated_meta.get("precision", src_suffix)
++    updated_meta["precision"] = target_suffix
++    updated_meta["weight_compression"] = {
++        "layout": "separate",
++        "mode": nncf_mode.name,
++        "short_tag": short_tag,
++        "group_size": group_size if short_tag == "int4" else None,
++        "ratio": ratio if short_tag == "int4" else None,
++        "all_layers": all_layers if short_tag == "int4" else None,
++        "quantized_components": sorted(quantize_set),
++        "total_source_bin_mb": round(total_src_mb, 2),
++        "total_output_bin_mb": round(total_dst_mb, 2),
++        "total_compression_ratio": round(total_src_mb / total_dst_mb, 2) if total_dst_mb > 0 else 1.0,
++        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
++        "components": component_reports,
++    }
++    meta_out = output_dir / "export_metadata.json"
++    with open(meta_out, "w") as f:
++        json.dump(updated_meta, f, indent=2)
++    logger.info("\n  Saved updated metadata to %s", meta_out)
++    logger.info(
++        "  Total separate-OV weights: %.1f MB -> %.1f MB (%.2fx reduction)",
++        total_src_mb,
++        total_dst_mb,
++        (total_src_mb / total_dst_mb) if total_dst_mb > 0 else 1.0,
++    )
++    return updated_meta["weight_compression"]
++
++
++def quantize_single_pipeline(
++    input_dir: Path,
++    output_dir: Path,
++    precision_arg: str,
++    group_size: int,
++    ratio: float,
++    all_layers: bool,
++    backup_mode_arg: str | None,
++    verify: bool,
++    verify_device: str,
++) -> dict[str, Any]:
++    """Quantize a merged single-IR OpenVINO directory."""
++    _, _, CompressWeightsMode = _import_nncf()
++    short_tag, nncf_mode = _resolve_nncf_mode(precision_arg, CompressWeightsMode)
++    backup_mode = _resolve_backup_mode(backup_mode_arg, CompressWeightsMode)
++
++    src_xml = resolve_single_xml(input_dir)
++    base_stem = src_xml.stem
++    for suffix in ("_fp16", "_fp32"):
++        if base_stem.endswith(suffix):
++            base_stem = base_stem[: -len(suffix)]
++            break
++
++    dst_xml = output_dir / f"{base_stem}_{short_tag}.xml"
++
++    logger.info("=" * 80)
++    logger.info("Quantizing Single (Merged) OpenVINO Pipeline")
++    logger.info("=" * 80)
++    logger.info("  Input XML:  %s", src_xml)
++    logger.info("  Output XML: %s", dst_xml)
++    logger.info("  NNCF mode:  %s", nncf_mode.name)
++
++    if output_dir.exists() and output_dir.resolve() != input_dir.resolve():
++        existing_xmls = [p for p in output_dir.glob("*.xml") if p.name != dst_xml.name]
++        if existing_xmls:
++            raise ValueError(
++                f"Output directory {output_dir} already contains other XML files: {[p.name for p in existing_xmls]}. "
++                "Single-OV inference requires exactly one XML file per directory."
++            )
++    elif output_dir.resolve() == input_dir.resolve():
++        raise ValueError(
++            "For Single-OV models, --output-dir must be different from --input-dir because "
++            "Single-OV inference requires exactly one .xml file in the directory."
++        )
++
++    output_dir.mkdir(parents=True, exist_ok=True)
++    metadata = _load_metadata_if_present(input_dir)
++
++    report = compress_single_xml_file(
++        src_xml=src_xml,
++        dst_xml=dst_xml,
++        nncf_mode=nncf_mode,
++        short_tag=short_tag,
++        group_size=group_size,
++        ratio=ratio,
++        all_layers=all_layers,
++        backup_mode=backup_mode,
++    )
++    if verify:
++        report["verification"] = verify_ov_pair(
++            label=dst_xml.stem,
++            ref_xml=src_xml,
++            quant_xml=dst_xml,
++            metadata=metadata,
++            device=verify_device,
++        )
++
++    _copy_config_dir(input_dir, output_dir)
++
++    updated_meta = dict(metadata)
++    updated_meta["source_precision"] = updated_meta.get("precision", "fp16")
++    updated_meta["precision"] = f"fp16_{short_tag}"
++    updated_meta["weight_compression"] = {
++        "layout": "single",
++        "mode": nncf_mode.name,
++        "short_tag": short_tag,
++        "group_size": group_size if short_tag == "int4" else None,
++        "ratio": ratio if short_tag == "int4" else None,
++        "all_layers": all_layers if short_tag == "int4" else None,
++        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
++        **report,
++    }
++
++    # Write `{base_stem}_metadata.json` so `_load_single_ov_metadata` and
++    # `_load_static_seq_len_from_metadata` resolve `llm_static_seq_len` automatically.
++    meta_out = output_dir / f"{base_stem}_metadata.json"
++    with open(meta_out, "w") as f:
++        json.dump(updated_meta, f, indent=2)
++    logger.info("  Saved updated metadata to %s", meta_out)
++    return updated_meta["weight_compression"]
++
++
++def build_parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description="Quantize (weight-compress) GR00T N1.7 OpenVINO models (separate and single) to INT8 / INT4",
++        formatter_class=argparse.RawTextHelpFormatter,
++    )
++    parser.add_argument(
++        "--input-dir",
++        type=str,
++        required=True,
++        help="Input directory containing exported FP16/FP32 OpenVINO IR model(s).",
++    )
++    parser.add_argument(
++        "--output-dir",
++        type=str,
++        default=None,
++        help=(
++            "Output directory for quantized model(s). "
++            "If omitted, defaults to <input-dir>_<precision>. "
++            "When --precision both is used, suffixes _int8 and _int4 are appended."
++        ),
++    )
++    parser.add_argument(
++        "--layout",
++        type=str,
++        default="auto",
++        choices=["auto", "separate", "single"],
++        help="Model directory layout: auto-detect (default), separate (split components), or single (merged IR).",
++    )
++    parser.add_argument(
++        "--precision",
++        "--mode",
++        dest="precision",
++        type=str,
++        default="int8",
++        choices=["int8", "int4", "both", "int8_asym", "int8_sym", "int4_sym", "int4_asym"],
++        help=(
++            "Weight compression mode (default: int8):\n"
++            "  int8 / int8_asym : NNCF INT8_ASYM weight compression\n"
++            "  int8_sym         : NNCF INT8_SYM weight compression\n"
++            "  int4 / int4_sym  : NNCF INT4_SYM weight compression\n"
++            "  int4_asym        : NNCF INT4_ASYM weight compression\n"
++            "  both             : Run both INT8 (INT8_ASYM) and INT4 (INT4_SYM) into <output-dir>_int8 and <output-dir>_int4"
++        ),
++    )
++    parser.add_argument(
++        "--components",
++        type=str,
++        nargs="+",
++        default=None,
++        help=(
++            "Optional list of component names to quantize in separate mode "
++            f"(choices: {list(KNOWN_SEPARATE_COMPONENTS)}). "
++            "Unselected components are copied in FP16/FP32 with the target filename suffix."
++        ),
++    )
++    parser.add_argument(
++        "--group-size",
++        type=int,
++        default=128,
++        help="Channel group size for INT4 quantization (default: 128).",
++    )
++    parser.add_argument(
++        "--ratio",
++        type=float,
++        default=1.0,
++        help="Ratio of layers compressed to INT4 vs kept in backup precision (default: 1.0).",
++    )
++    parser.add_argument(
++        "--all-layers",
++        action="store_true",
++        help="Compress all layers including embeddings and final projections in INT4 mode.",
++    )
++    parser.add_argument(
++        "--backup-mode",
++        type=str,
++        default=None,
++        choices=["none", "int8_asym", "int8_sym"],
++        help="Optional backup precision mode for INT4 compression.",
++    )
++    parser.add_argument(
++        "--verify",
++        action="store_true",
++        help="Run a quick OpenVINO accuracy check (quantized IR vs source IR) after compression.",
++    )
++    parser.add_argument(
++        "--verify-device",
++        type=str,
++        default="CPU",
++        choices=["CPU", "GPU", "NPU", "AUTO"],
++        help="OpenVINO device used when --verify is enabled (default: CPU).",
++    )
++    return parser
++
++
++def _resolve_target_output_dir(input_dir: Path, output_dir_arg: str | None, precision_item: str, is_both: bool) -> Path:
++    short_tag = "int8" if "int8" in precision_item.lower() else "int4"
++    if output_dir_arg is None:
++        return input_dir.parent / f"{input_dir.name}_{short_tag}"
++    base_out = Path(output_dir_arg).expanduser()
++    if is_both:
++        return base_out.parent / f"{base_out.name}_{short_tag}"
++    return base_out
++
++
++def main() -> None:
++    args = build_parser().parse_args()
++    input_dir = Path(args.input_dir).expanduser().resolve()
++    if not input_dir.is_dir():
++        raise FileNotFoundError(f"Input directory not found: {input_dir}")
++
++    layout = detect_layout(input_dir, args.layout)
++    is_both = args.precision.lower() == "both"
++    precision_list = ["int8", "int4"] if is_both else [args.precision]
++
++    for prec in precision_list:
++        target_out = _resolve_target_output_dir(input_dir, args.output_dir, prec, is_both=is_both)
++        if layout == "separate":
++            quantize_separate_pipeline(
++                input_dir=input_dir,
++                output_dir=target_out,
++                precision_arg=prec,
++                selected_components=args.components,
++                group_size=args.group_size,
++                ratio=args.ratio,
++                all_layers=args.all_layers,
++                backup_mode_arg=args.backup_mode,
++                verify=args.verify,
++                verify_device=args.verify_device,
++            )
++        else:
++            quantize_single_pipeline(
++                input_dir=input_dir,
++                output_dir=target_out,
++                precision_arg=prec,
++                group_size=args.group_size,
++                ratio=args.ratio,
++                all_layers=args.all_layers,
++                backup_mode_arg=args.backup_mode,
++                verify=args.verify,
++                verify_device=args.verify_device,
++            )
++
++    logger.info("\nAll quantization tasks completed successfully.")
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.43.0
+
