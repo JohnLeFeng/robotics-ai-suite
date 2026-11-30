@@ -1,0 +1,724 @@
+From 50d18dd5e373753eebb85aea32d7f1bc476f8a79 Mon Sep 17 00:00:00 2001
+From: John Feng <john.feng@intel.com>
+Date: Tue, 1 Dec 2026 03:16:03 +0800
+Subject: [PATCH] Add LIBERO demo evaluation and accuracy comparison video
+ rendering script
+
+---
+ evaluate_and_render_libero_video.py | 704 ++++++++++++++++++++++++++++
+ 1 file changed, 704 insertions(+)
+ create mode 100644 evaluate_and_render_libero_video.py
+
+diff --git a/evaluate_and_render_libero_video.py b/evaluate_and_render_libero_video.py
+new file mode 100644
+index 0000000..4bc4cfd
+--- /dev/null
++++ b/evaluate_and_render_libero_video.py
+@@ -0,0 +1,704 @@
++#!/usr/bin/env python3
++# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
++# SPDX-License-Identifier: Apache-2.0
++
++"""Evaluate LIBERO demo trajectories with OpenVINO (GPU & NPU) and render an accuracy comparison MP4 video."""
++
++from __future__ import annotations
++
++import json
++import sys
++import time
++from copy import deepcopy
++from pathlib import Path
++from typing import Any
++
++import av
++import cv2
++import numpy as np
++import torch
++
++SCRIPT_DIR = Path(__file__).resolve().parent
++REPO_DIR = SCRIPT_DIR
++sys.path.insert(0, str(REPO_DIR))
++sys.path.insert(0, str(REPO_DIR / "scripts" / "deployment"))
++
++from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
++from gr00t.data.dataset.sharded_single_step_dataset import extract_step_data
++from gr00t.data.embodiment_tags import EmbodimentTag
++from gr00t.policy.gr00t_policy import Gr00tPolicy
++from ov_n1d7_forward import setup_openvino_models_n1d7_full
++from standalone_inference_script import parse_action_gr00t, parse_observation_gr00t
++
++
++ACTION_DIM_NAMES = [
++    "x (dx)",
++    "y (dy)",
++    "z (dz)",
++    "roll",
++    "pitch",
++    "yaw",
++    "gripper",
++]
++
++
++def extract_gt_and_state(traj, state_keys: list[str], action_keys: list[str], actual_steps: int):
++    def _extract(columns: list[str]):
++        np_dict = {}
++        for column in columns:
++            np_dict[column] = np.vstack([arr for arr in traj[column]])
++        return np.concatenate([np_dict[column] for column in columns], axis=-1)
++
++    state_arr = _extract([f"state.{k}" for k in state_keys])[:actual_steps]
++    gt_arr = _extract([f"action.{k}" for k in action_keys])[:actual_steps]
++    return state_arr, gt_arr
++
++
++def collect_episode_observations(
++    loader: LeRobotEpisodeLoader,
++    traj_id: int,
++    embodiment_tag: EmbodimentTag,
++    max_steps: int = 300,
++):
++    traj = loader[traj_id]
++    actual_steps = min(max_steps, len(traj))
++    state_keys = loader.modality_configs["state"].modality_keys
++    action_keys = loader.modality_configs["action"].modality_keys
++    state_arr, gt_arr = extract_gt_and_state(traj, state_keys, action_keys, actual_steps)
++
++    modality_configs_no_action = deepcopy(loader.modality_configs)
++    modality_configs_no_action.pop("action")
++
++    frames_main = []
++    frames_wrist = []
++    parsed_obs_by_step = {}
++    task_text = ""
++
++    for step_idx in range(actual_steps):
++        dp = extract_step_data(traj, step_idx, modality_configs_no_action, embodiment_tag)
++        if not task_text and dp.text:
++            task_text = dp.text
++        img_main = np.array(dp.images["image"])[0]
++        img_wrist = np.array(dp.images["wrist_image"])[0]
++        frames_main.append(img_main)
++        frames_wrist.append(img_wrist)
++
++        obs = {}
++        for k, v in dp.states.items():
++            obs[f"state.{k}"] = v
++        for k, v in dp.images.items():
++            obs[f"video.{k}"] = np.array(v)
++        for lang_key in loader.modality_configs["language"].modality_keys:
++            obs[lang_key] = dp.text
++        parsed_obs_by_step[step_idx] = parse_observation_gr00t(obs, loader.modality_configs)
++
++    return {
++        "traj_id": traj_id,
++        "actual_steps": actual_steps,
++        "task_text": task_text,
++        "state_keys": state_keys,
++        "action_keys": action_keys,
++        "state_arr": state_arr,
++        "gt_arr": gt_arr,
++        "frames_main": frames_main,
++        "frames_wrist": frames_wrist,
++        "parsed_obs_by_step": parsed_obs_by_step,
++    }
++
++
++def run_policy_on_episodes(
++    policy,
++    episodes: list[dict[str, Any]],
++    action_horizon: int = 16,
++    diffusion_seed: int = 0,
++) -> dict[int, dict[str, Any]]:
++    results = {}
++    for ep in episodes:
++        traj_id = ep["traj_id"]
++        actual_steps = ep["actual_steps"]
++        action_keys = ep["action_keys"]
++        step_counts = list(range(0, actual_steps, action_horizon))
++
++        pred_actions = []
++        infer_times = []
++        for idx, sc in enumerate(step_counts):
++            parsed_obs = ep["parsed_obs_by_step"][sc]
++            t0 = time.time()
++            with torch.random.fork_rng(devices=[]):
++                torch.manual_seed(diffusion_seed)
++                _action_chunk, _ = policy.get_action(parsed_obs)
++            dt = time.time() - t0
++            if idx >= 1:
++                infer_times.append(dt)
++
++            action_chunk = parse_action_gr00t(_action_chunk)
++            for j in range(action_horizon):
++                concat_pred = np.concatenate(
++                    [
++                        np.atleast_1d(np.atleast_1d(action_chunk[f"action.{k}"])[j])
++                        for k in action_keys
++                    ],
++                    axis=0,
++                )
++                pred_actions.append(concat_pred)
++
++        pred_arr = np.array(pred_actions)[:actual_steps]
++        gt_arr = ep["gt_arr"]
++        mse = float(np.mean((gt_arr - pred_arr) ** 2))
++        mae = float(np.mean(np.abs(gt_arr - pred_arr)))
++        cos = float(
++            np.dot(gt_arr.flatten(), pred_arr.flatten())
++            / (np.linalg.norm(gt_arr.flatten()) * np.linalg.norm(pred_arr.flatten()) + 1e-12)
++        )
++        mean_lat_ms = float(np.mean(infer_times) * 1000.0) if infer_times else 0.0
++        results[traj_id] = {
++            "pred_arr": pred_arr,
++            "mse": mse,
++            "mae": mae,
++            "cosine": cos,
++            "mean_latency_ms": mean_lat_ms,
++        }
++        print(
++            f"  [Traj {traj_id}] steps={actual_steps} | Unnorm MSE={mse:.5f} | MAE={mae:.5f} | "
++            f"Cosine vs GT={cos:.4f} | Mean Latency={mean_lat_ms:.1f} ms"
++        )
++    return results
++
++
++def setup_hybrid_npu_gpu_policy(policy, ov_model_path: str):
++    """Run Backbone + State Encoder on NPU and Fused DiT on GPU."""
++    import openvino as ov
++    from functools import partial
++    from ov_n1d7_forward import (
++        _compile_or_lazy,
++        _load_llm_static_seq_len,
++        action_head_fused_openvino_forward_full,
++        qwen3_backbone_openvino_forward_full,
++    )
++
++    ov_path = Path(ov_model_path)
++    if hasattr(policy.model.backbone.model.model, "visual"):
++        del policy.model.backbone.model.model.visual
++    if hasattr(policy.model.backbone.model.model, "language_model"):
++        embed_tokens = policy.model.backbone.model.model.language_model.embed_tokens
++        policy.model.backbone.embed_tokens_preserved = embed_tokens
++        if hasattr(policy.model.backbone.model.model.language_model, "layers"):
++            del policy.model.backbone.model.model.language_model.layers
++    for attr in ("state_encoder", "action_encoder", "model", "action_decoder"):
++        if hasattr(policy.model.action_head, attr):
++            delattr(policy.model.action_head, attr)
++    if hasattr(policy.model.action_head, "vlln"):
++        policy.model.backbone.vlln_preserved = policy.model.action_head.vlln
++
++    core = ov.Core()
++    cache_dir = ov_path.parent / ".ov_cache"
++    cache_dir.mkdir(parents=True, exist_ok=True)
++    core.set_property({"CACHE_DIR": str(cache_dir)})
++    core.set_property("GPU", {"CACHE_DIR": str(cache_dir), "PERFORMANCE_HINT": "LATENCY", "NUM_STREAMS": "1"})
++
++    suffix = "fp16"
++    policy.model.backbone.vit_ov_model = _compile_or_lazy(
++        core, core.read_model(str(ov_path / f"vit_{suffix}.xml")), "vit", "NPU", static_shape=True
++    )
++    policy.model.backbone.llm_ov_model = _compile_or_lazy(
++        core, core.read_model(str(ov_path / f"llm_{suffix}.xml")), "llm", "NPU", static_shape=True
++    )
++    policy.model.backbone.vl_self_attention_ov_model = _compile_or_lazy(
++        core,
++        core.read_model(str(ov_path / f"vl_self_attention_{suffix}.xml")),
++        "vl_self_attention",
++        "NPU",
++        static_shape=True,
++    )
++    policy.model.action_head.state_encoder_ov_model = _compile_or_lazy(
++        core,
++        core.read_model(str(ov_path / f"state_encoder_{suffix}.xml")),
++        "state_encoder",
++        "NPU",
++        static_shape=True,
++    )
++    policy.model.action_head.dit_fused_ov_model = _compile_or_lazy(
++        core,
++        core.read_model(str(ov_path / f"dit_fused_{suffix}.xml")),
++        "dit_fused",
++        "GPU",
++        static_shape=True,
++    )
++    policy.model.backbone.llm_static_seq_len = _load_llm_static_seq_len(ov_path)
++    policy.model.backbone.forward = partial(qwen3_backbone_openvino_forward_full, policy.model.backbone)
++    policy.model.action_head.get_action = partial(
++        action_head_fused_openvino_forward_full, policy.model.action_head
++    )
++
++
++def render_comparison_video(
++    episodes: list[dict[str, Any]],
++    all_model_runs: dict[str, dict[int, dict[str, Any]]],
++    output_mp4_path: Path,
++    action_horizon: int = 16,
++    fps: int = 20,
++):
++    width, height = 1600, 900
++    output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
++
++    container = av.open(str(output_mp4_path), mode="w")
++    stream = container.add_stream("h264", rate=fps)
++    stream.width = width
++    stream.height = height
++    stream.pix_fmt = "yuv420p"
++    stream.options = {"crf": "18", "profile:v": "high"}
++
++    # BGR colors for OpenCV drawing
++    color_gt = (245, 245, 245)          # White/Light Gray: Ground Truth
++    color_pt = (255, 190, 60)           # Cyan/Blue: PyTorch Reference
++    color_gpu_fp16 = (120, 235, 90)     # Bright Green: GPU FP16
++    color_gpu_int8 = (80, 200, 255)     # Amber/Gold: GPU INT8
++    color_gpu_int4 = (60, 140, 255)     # Orange: GPU INT4
++    color_npu_fp16 = (250, 130, 190)    # Purple/Magenta: NPU FP16
++    color_hybrid = (130, 130, 255)      # Coral/Red: Hybrid NPU+GPU
++
++    series_styles = [
++        ("PyTorch FP32", color_pt, 2),
++        ("GPU FP16 (Sep-OV)", color_gpu_fp16, 2),
++        ("GPU INT8 (Sep-OV)", color_gpu_int8, 2),
++        ("GPU INT4 (Sep-OV)", color_gpu_int4, 2),
++        ("NPU FP16 (All 5 on NPU)", color_npu_fp16, 2),
++        ("Hybrid (NPU Backbone + GPU DiT)", color_hybrid, 2),
++    ]
++
++    for ep in episodes:
++        traj_id = ep["traj_id"]
++        actual_steps = ep["actual_steps"]
++        gt_arr = ep["gt_arr"]
++        task_text = ep["task_text"]
++
++        # Precompute y-axis min/max per action dimension for this episode
++        dim_ranges = []
++        for d in range(7):
++            vals = [gt_arr[:, d]]
++            for m_name, _ in [(s[0], s[1]) for s in series_styles]:
++                if m_name in all_model_runs and traj_id in all_model_runs[m_name]:
++                    vals.append(all_model_runs[m_name][traj_id]["pred_arr"][:, d])
++            concat_v = np.concatenate(vals)
++            vmin, vmax = float(np.min(concat_v)), float(np.max(concat_v))
++            span = max(vmax - vmin, 0.15)
++            dim_ranges.append((vmin - 0.12 * span, vmax + 0.12 * span))
++
++        for step_idx in range(actual_steps):
++            canvas = np.full((height, width, 3), (28, 20, 14), dtype=np.uint8)  # Dark slate BGR
++
++            # Top header bar
++            cv2.rectangle(canvas, (0, 0), (width, 72), (45, 32, 22), -1)
++            cv2.line(canvas, (0, 72), (width, 72), (90, 70, 50), 1)
++            cv2.putText(
++                canvas,
++                f"GR00T N1.7 OpenVINO LIBERO Demo Accuracy & NPU Evaluation  |  Episode {traj_id + 1}/3  |  Step {step_idx + 1:03d}/{actual_steps:03d}",
++                (24, 30),
++                cv2.FONT_HERSHEY_SIMPLEX,
++                0.72,
++                (248, 250, 252),
++                2,
++                cv2.LINE_AA,
++            )
++            cv2.putText(
++                canvas,
++                f"Task: \"{task_text}\"",
++                (24, 58),
++                cv2.FONT_HERSHEY_SIMPLEX,
++                0.56,
++                (248, 189, 56),
++                1,
++                cv2.LINE_AA,
++            )
++
++            # Left panel: Dual camera views
++            cam_y = 90
++            img_main_rgb = ep["frames_main"][step_idx]
++            img_wrist_rgb = ep["frames_wrist"][step_idx]
++            img_main_bgr = cv2.cvtColor(img_main_rgb, cv2.COLOR_RGB2BGR)
++            img_wrist_bgr = cv2.cvtColor(img_wrist_rgb, cv2.COLOR_RGB2BGR)
++
++            cam_size = 270
++            main_resized = cv2.resize(img_main_bgr, (cam_size, cam_size), interpolation=cv2.INTER_AREA)
++            wrist_resized = cv2.resize(img_wrist_bgr, (cam_size, cam_size), interpolation=cv2.INTER_AREA)
++
++            # Draw camera frames
++            canvas[cam_y : cam_y + cam_size, 24 : 24 + cam_size] = main_resized
++            cv2.rectangle(canvas, (24, cam_y), (24 + cam_size, cam_y + cam_size), (120, 100, 80), 1)
++            cv2.putText(
++                canvas,
++                "Agent View (observation.images.image)",
++                (26, cam_y + cam_size + 20),
++                cv2.FONT_HERSHEY_SIMPLEX,
++                0.44,
++                (200, 210, 220),
++                1,
++                cv2.LINE_AA,
++            )
++
++            wrist_x = 24 + cam_size + 20
++            canvas[cam_y : cam_y + cam_size, wrist_x : wrist_x + cam_size] = wrist_resized
++            cv2.rectangle(canvas, (wrist_x, cam_y), (wrist_x + cam_size, cam_y + cam_size), (120, 100, 80), 1)
++            cv2.putText(
++                canvas,
++                "Wrist Camera (observation.images.wrist_image)",
++                (wrist_x + 2, cam_y + cam_size + 20),
++                cv2.FONT_HERSHEY_SIMPLEX,
++                0.44,
++                (200, 210, 220),
++                1,
++                cv2.LINE_AA,
++            )
++
++            # Left bottom panel: Live Accuracy & Latency Metrics Table
++            table_y = cam_y + cam_size + 42
++            cv2.rectangle(canvas, (24, table_y), (584, 878), (38, 28, 18), -1)
++            cv2.rectangle(canvas, (24, table_y), (584, 878), (85, 68, 52), 1)
++
++            cv2.putText(
++                canvas,
++                "Trajectory Accuracy & Latency Summary (7-DoF Unnormalized Actions)",
++                (38, table_y + 28),
++                cv2.FONT_HERSHEY_SIMPLEX,
++                0.48,
++                (248, 250, 252),
++                1,
++                cv2.LINE_AA,
++            )
++            cv2.line(canvas, (36, table_y + 38), (572, table_y + 38), (75, 60, 45), 1)
++
++            # Table headers
++            headers = [("Configuration", 38), ("Lat (ms)", 275), ("vs GT MSE", 355), ("vs PT Cos", 460)]
++            for h_text, hx in headers:
++                cv2.putText(
++                    canvas,
++                    h_text,
++                    (hx, table_y + 60),
++                    cv2.FONT_HERSHEY_SIMPLEX,
++                    0.42,
++                    (175, 165, 150),
++                    1,
++                    cv2.LINE_AA,
++                )
++
++            pt_pred_ep = all_model_runs["PyTorch FP32"][traj_id]["pred_arr"]
++
++            row_y = table_y + 88
++            for m_name, m_color, _ in series_styles:
++                m_res = all_model_runs[m_name][traj_id]
++                m_pred = m_res["pred_arr"]
++                # Cosine similarity vs PyTorch across trajectory up to current step
++                s_end = max(step_idx + 1, 2)
++                pt_slice = pt_pred_ep[:s_end].flatten()
++                ov_slice = m_pred[:s_end].flatten()
++                cos_vs_pt = float(
++                    np.dot(pt_slice, ov_slice)
++                    / (np.linalg.norm(pt_slice) * np.linalg.norm(ov_slice) + 1e-12)
++                )
++                mae_vs_pt = float(np.mean(np.abs(pt_slice - ov_slice)))
++
++                cv2.circle(canvas, (44, row_y - 5), 5, m_color, -1)
++                cv2.putText(
++                    canvas,
++                    m_name,
++                    (56, row_y),
++                    cv2.FONT_HERSHEY_SIMPLEX,
++                    0.42,
++                    (235, 240, 245),
++                    1,
++                    cv2.LINE_AA,
++                )
++                cv2.putText(
++                    canvas,
++                    f"{m_res['mean_latency_ms']:.1f}",
++                    (280, row_y),
++                    cv2.FONT_HERSHEY_SIMPLEX,
++                    0.42,
++                    m_color,
++                    1,
++                    cv2.LINE_AA,
++                )
++                cv2.putText(
++                    canvas,
++                    f"{m_res['mse']:.4f}",
++                    (360, row_y),
++                    cv2.FONT_HERSHEY_SIMPLEX,
++                    0.42,
++                    (220, 225, 230),
++                    1,
++                    cv2.LINE_AA,
++                )
++                cv2.putText(
++                    canvas,
++                    f"{cos_vs_pt:.5f} (MAE {mae_vs_pt:.3f})",
++                    (445, row_y),
++                    cv2.FONT_HERSHEY_SIMPLEX,
++                    0.38,
++                    (130, 235, 160) if cos_vs_pt > 0.995 else (120, 210, 250),
++                    1,
++                    cv2.LINE_AA,
++                )
++                row_y += 28
++
++            # Current step instantaneous 7-DoF values box
++            cv2.line(canvas, (36, row_y + 2), (572, row_y + 2), (75, 60, 45), 1)
++            cv2.putText(
++                canvas,
++                f"Live Step {step_idx:03d} Action Vector [x, y, z, roll, pitch, yaw, gripper]:",
++                (38, row_y + 22),
++                cv2.FONT_HERSHEY_SIMPLEX,
++                0.42,
++                (248, 189, 56),
++                1,
++                cv2.LINE_AA,
++            )
++
++            live_rows = [
++                ("Ground Truth", gt_arr[step_idx], color_gt),
++                ("PyTorch FP32", pt_pred_ep[step_idx], color_pt),
++                ("GPU FP16 (OV)", all_model_runs["GPU FP16 (Sep-OV)"][traj_id]["pred_arr"][step_idx], color_gpu_fp16),
++                ("GPU INT8 (OV)", all_model_runs["GPU INT8 (Sep-OV)"][traj_id]["pred_arr"][step_idx], color_gpu_int8),
++                ("GPU INT4 (OV)", all_model_runs["GPU INT4 (Sep-OV)"][traj_id]["pred_arr"][step_idx], color_gpu_int4),
++                ("NPU FP16 (OV)", all_model_runs["NPU FP16 (All 5 on NPU)"][traj_id]["pred_arr"][step_idx], color_npu_fp16),
++                ("Hybrid NPU+GPU", all_model_runs["Hybrid (NPU Backbone + GPU DiT)"][traj_id]["pred_arr"][step_idx], color_hybrid),
++            ]
++            vec_y = row_y + 44
++            for lbl, vec, c in live_rows:
++                vec_str = " ".join(f"{v:+5.2f}" for v in vec)
++                cv2.putText(
++                    canvas,
++                    f"{lbl:14s}: [{vec_str}]",
++                    (38, vec_y),
++                    cv2.FONT_HERSHEY_SIMPLEX,
++                    0.38,
++                    c,
++                    1,
++                    cv2.LINE_AA,
++                )
++                vec_y += 21
++
++            # Right panel: 7-DoF Action Trajectory Plots
++            plot_left = 612
++            plot_right = 1576
++            plot_w = plot_right - plot_left
++
++            # Legend at top of right panel
++            leg_x = plot_left
++            leg_y = 98
++            cv2.circle(canvas, (leg_x + 6, leg_y - 4), 5, color_gt, -1)
++            cv2.putText(canvas, "Ground Truth", (leg_x + 16, leg_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, color_gt, 1, cv2.LINE_AA)
++            leg_x += 120
++            for s_name, s_col, _ in series_styles:
++                short_lbl = s_name.split(" (")[0]
++                cv2.circle(canvas, (leg_x + 6, leg_y - 4), 5, s_col, -1)
++                cv2.putText(canvas, short_lbl, (leg_x + 16, leg_y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, s_col, 1, cv2.LINE_AA)
++                leg_x += 138
++
++            plot_top_start = 114
++            plot_h = 98
++            plot_gap = 10
++
++            def _to_xy(t_idx: int, val: float, p_top: int, vmin: float, vmax: float) -> tuple[int, int]:
++                px = plot_left + int((t_idx / max(actual_steps - 1, 1)) * (plot_w - 1))
++                norm = (val - vmin) / max(vmax - vmin, 1e-6)
++                norm = float(np.clip(norm, 0.0, 1.0))
++                py = p_top + plot_h - 8 - int(norm * (plot_h - 16))
++                return px, py
++
++            for d in range(7):
++                p_top = plot_top_start + d * (plot_h + plot_gap)
++                p_bot = p_top + plot_h
++                vmin, vmax = dim_ranges[d]
++
++                cv2.rectangle(canvas, (plot_left, p_top), (plot_right, p_bot), (36, 26, 18), -1)
++                cv2.rectangle(canvas, (plot_left, p_top), (plot_right, p_bot), (75, 60, 45), 1)
++
++                # Zero line if inside range
++                if vmin < 0 < vmax:
++                    _, y0 = _to_xy(0, 0.0, p_top, vmin, vmax)
++                    cv2.line(canvas, (plot_left, y0), (plot_right, y0), (55, 45, 35), 1)
++
++                # Mark inference horizon boundaries
++                for h_step in range(0, actual_steps, action_horizon):
++                    hx, _ = _to_xy(h_step, 0.0, p_top, vmin, vmax)
++                    cv2.line(canvas, (hx, p_top), (hx, p_bot), (46, 36, 26), 1)
++
++                # Draw full Ground Truth curve in faint gray, and up to step_idx in bright white
++                gt_pts_full = np.array([_to_xy(t, gt_arr[t, d], p_top, vmin, vmax) for t in range(actual_steps)], dtype=np.int32)
++                cv2.polylines(canvas, [gt_pts_full], False, (95, 95, 95), 1, cv2.LINE_AA)
++                if step_idx >= 1:
++                    cv2.polylines(canvas, [gt_pts_full[: step_idx + 1]], False, color_gt, 2, cv2.LINE_AA)
++
++                # Draw each model's predicted trajectory up to step_idx
++                if step_idx >= 1:
++                    for s_name, s_col, thickness in series_styles:
++                        pred_d = all_model_runs[s_name][traj_id]["pred_arr"][:, d]
++                        pts = np.array(
++                            [_to_xy(t, pred_d[t], p_top, vmin, vmax) for t in range(step_idx + 1)],
++                            dtype=np.int32,
++                        )
++                        cv2.polylines(canvas, [pts], False, s_col, thickness, cv2.LINE_AA)
++
++                # Current playhead vertical line
++                cur_x, _ = _to_xy(step_idx, 0.0, p_top, vmin, vmax)
++                cv2.line(canvas, (cur_x, p_top), (cur_x, p_bot), (120, 210, 255), 1)
++
++                # Dimension label
++                cv2.putText(
++                    canvas,
++                    f"Dim {d}: {ACTION_DIM_NAMES[d]}",
++                    (plot_left + 8, p_top + 18),
++                    cv2.FONT_HERSHEY_SIMPLEX,
++                    0.42,
++                    (220, 230, 240),
++                    1,
++                    cv2.LINE_AA,
++                )
++
++            frame_rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
++            av_frame = av.VideoFrame.from_ndarray(frame_rgb, format="rgb24")
++            for packet in stream.encode(av_frame):
++                container.mux(packet)
++
++    for packet in stream.encode():
++        container.mux(packet)
++    container.close()
++    print(f"Saved video to: {output_mp4_path}")
++
++
++def main():
++    torch.set_num_threads(4)
++    model_path = str(REPO_DIR / "checkpoints" / "GR00T-N1.7-LIBERO" / "libero_10")
++    dataset_path = str(REPO_DIR / "demo_data" / "libero_demo")
++    embodiment_tag = EmbodimentTag.LIBERO_PANDA
++    action_horizon = 16
++
++    print("=== Step 1: Loading PyTorch Policy & LIBERO Demo Dataset ===")
++    policy = Gr00tPolicy(
++        embodiment_tag=embodiment_tag,
++        model_path=model_path,
++        device="cpu",
++        enable_ov=True,
++    )
++    loader = LeRobotEpisodeLoader(
++        dataset_path=dataset_path,
++        modality_configs=policy.get_modality_config(),
++        video_backend="torchcodec",
++        video_backend_kwargs=None,
++    )
++
++    traj_ids = [0, 1, 2]
++    episodes = [
++        collect_episode_observations(loader, tid, embodiment_tag, max_steps=300)
++        for tid in traj_ids
++    ]
++
++    all_model_runs: dict[str, dict[int, dict[str, Any]]] = {}
++
++    print("\n=== Step 2: Evaluating Original PyTorch FP32 Model ===")
++    all_model_runs["PyTorch FP32"] = run_policy_on_episodes(
++        policy, episodes, action_horizon=action_horizon, diffusion_seed=0
++    )
++
++    ov_configs = [
++        ("GPU FP16 (Sep-OV)", "/home/intel/openvino_models/libero_full_direct_optimal", "GPU"),
++        ("GPU INT8 (Sep-OV)", "/home/intel/openvino_models/libero_full_direct_optimal_int8", "GPU"),
++        ("GPU INT4 (Sep-OV)", "/home/intel/openvino_models/libero_full_direct_optimal_int4", "GPU"),
++        ("NPU FP16 (All 5 on NPU)", "/home/intel/openvino_models/libero_full_direct_optimal", "NPU"),
++    ]
++
++    for label, ov_dir, dev in ov_configs:
++        print(f"\n=== Step 3: Evaluating {label} [{ov_dir} on {dev}] ===")
++        ov_policy = Gr00tPolicy(
++            embodiment_tag=embodiment_tag,
++            model_path=model_path,
++            device="cpu",
++            enable_ov=True,
++        )
++        setup_openvino_models_n1d7_full(
++            ov_policy,
++            ov_model_path=ov_dir,
++            device=dev,
++            use_fused_dit=True,
++            static_shape=True,
++        )
++        all_model_runs[label] = run_policy_on_episodes(
++            ov_policy, episodes, action_horizon=action_horizon, diffusion_seed=0
++        )
++        del ov_policy
++
++    print("\n=== Step 4: Evaluating Hybrid NPU+GPU (Backbone/StateEnc on NPU + Fused DiT on GPU) ===")
++    hybrid_policy = Gr00tPolicy(
++        embodiment_tag=embodiment_tag,
++        model_path=model_path,
++        device="cpu",
++        enable_ov=True,
++    )
++    setup_hybrid_npu_gpu_policy(
++        hybrid_policy,
++        "/home/intel/openvino_models/libero_full_direct_optimal",
++    )
++    all_model_runs["Hybrid (NPU Backbone + GPU DiT)"] = run_policy_on_episodes(
++        hybrid_policy, episodes, action_horizon=action_horizon, diffusion_seed=0
++    )
++    del hybrid_policy
++
++    # Compute cross-trajectory summary metrics (both vs Ground Truth and vs PyTorch Reference)
++    summary_stats = {}
++    for m_name, traj_dict in all_model_runs.items():
++        gt_all = np.concatenate([ep["gt_arr"] for ep in episodes], axis=0)
++        pt_all = np.concatenate([all_model_runs["PyTorch FP32"][ep["traj_id"]]["pred_arr"] for ep in episodes], axis=0)
++        pred_all = np.concatenate([traj_dict[ep["traj_id"]]["pred_arr"] for ep in episodes], axis=0)
++
++        mse_vs_gt = float(np.mean((gt_all - pred_all) ** 2))
++        mae_vs_gt = float(np.mean(np.abs(gt_all - pred_all)))
++        cos_vs_gt = float(
++            np.dot(gt_all.flatten(), pred_all.flatten())
++            / (np.linalg.norm(gt_all.flatten()) * np.linalg.norm(pred_all.flatten()) + 1e-12)
++        )
++
++        mse_vs_pt = float(np.mean((pt_all - pred_all) ** 2))
++        mae_vs_pt = float(np.mean(np.abs(pt_all - pred_all)))
++        cos_vs_pt = float(
++            np.dot(pt_all.flatten(), pred_all.flatten())
++            / (np.linalg.norm(pt_all.flatten()) * np.linalg.norm(pred_all.flatten()) + 1e-12)
++        )
++        mean_lat = float(np.mean([traj_dict[ep["traj_id"]]["mean_latency_ms"] for ep in episodes]))
++
++        summary_stats[m_name] = {
++            "mse_vs_gt": mse_vs_gt,
++            "mae_vs_gt": mae_vs_gt,
++            "cos_vs_gt": cos_vs_gt,
++            "mse_vs_pt": mse_vs_pt,
++            "mae_vs_pt": mae_vs_pt,
++            "cos_vs_pt": cos_vs_pt,
++            "mean_latency_ms": mean_lat,
++            "per_traj": {
++                str(tid): {
++                    "mse_vs_gt": traj_dict[tid]["mse"],
++                    "mae_vs_gt": traj_dict[tid]["mae"],
++                    "cos_vs_gt": traj_dict[tid]["cosine"],
++                    "mean_latency_ms": traj_dict[tid]["mean_latency_ms"],
++                }
++                for tid in traj_ids
++            },
++        }
++
++    summary_path = Path("/tmp/libero_demo_eval_summary.json")
++    with open(summary_path, "w") as f:
++        json.dump(summary_stats, f, indent=2)
++    print(f"\nSaved trajectory evaluation summary to: {summary_path}")
++
++    out_video = REPO_DIR.parent / "libero_demo_ov_accuracy.mp4"
++    print(f"\n=== Step 5: Rendering MP4 Video ({out_video}) ===")
++    render_comparison_video(
++        episodes=episodes,
++        all_model_runs=all_model_runs,
++        output_mp4_path=out_video,
++        action_horizon=action_horizon,
++        fps=20,
++    )
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.43.0
+
