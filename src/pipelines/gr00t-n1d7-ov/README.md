@@ -198,10 +198,56 @@ uv run python scripts/deployment/run_base_ov_inference.py \
 - `--video-backend`: optional; video decoding backend when `--dataset-path` is provided (`decord`, `torchvision_av`, or `torchcodec`, default: `torchcodec`)
 - `--verify-pytorch`: optional; run an extra comparison between Separate-OV output and the original PyTorch model output (requires `--model-path` with PyTorch weights)
 - `--num-samples 10`: run 10 timed inference iterations
-- `--device GPU`: run OpenVINO inference on the GPU plugin
-- `--static-shape`: optional; reshape each OV component to static shapes captured from the first inference call before compilation
+- `--device GPU`: run OpenVINO inference on the GPU plugin (`CPU`, `GPU`, `NPU`, or `AUTO`)
+- `--static-shape`: optional; reshape each OV component to static shapes captured from the first inference call before compilation (required for `NPU`)
+- `--hybrid-npu-gpu`: optional; offload Backbone + State Encoder (`vit`, `llm`, `vl_self_attention`, `state_encoder`) to `NPU` while keeping `dit_fused` on `GPU`
+- `--npuw`: optional; compile the `llm` component on `NPU` using NPUW graph folding (`NPU_USE_NPUW=YES`, `NPUW_DEVICES=NPU`, `NPUW_FOLD=YES`, `NPUW_CWAI=YES`) for ~4x faster compilation
+- `--component-devices`: optional; custom per-component device mapping (e.g., `vit=NPU,llm=NPU,vl_self_attention=NPU,state_encoder=NPU,dit_fused=GPU`)
 - `--use-fused-dit`: optional; use the fused DiT IR when `dit_fused_*.xml` is present. If it is missing, the runtime falls back to the non-fused 3-component action-head path when those files are available
 - `--full-ov`: enable the full OpenVINO path for ViT, LLM, VL self-attention, and action head
+
+### Intel NPU, Hybrid (NPU + GPU), and NPUW Evaluation
+You can run all 5 Separate-OV components on Intel NPU (`--device NPU --static-shape`), or use **Hybrid NPU + GPU** placement (`--hybrid-npu-gpu`) with **NPUW** graph folding (`--npuw`) on the LLM component:
+
+```bash
+# Run all 5 Separate-OV components on Intel NPU
+uv run python scripts/deployment/run_base_ov_inference.py \
+  --ov-model-dir ~/openvino_models/libero_full_direct_optimal \
+  --embodiment-tag LIBERO_PANDA \
+  --device NPU \
+  --static-shape \
+  --use-fused-dit \
+  --full-ov
+
+# Run Hybrid NPU+GPU (Backbone + State Encoder on NPU, Fused DiT on GPU) with NPUW enabled for LLM
+uv run python scripts/deployment/run_base_ov_inference.py \
+  --ov-model-dir ~/openvino_models/libero_full_direct_optimal \
+  --embodiment-tag LIBERO_PANDA \
+  --device NPU \
+  --static-shape \
+  --use-fused-dit \
+  --full-ov \
+  --hybrid-npu-gpu \
+  --npuw
+```
+
+To reproduce the standalone **Standard NPU vs. NPUW** compiler benchmark (`NPU_USE_NPUW="YES"`, `NPUW_DEVICES="NPU"`, `NPUW_FOLD="YES"`, `NPUW_CWAI="YES"`) and per-component GPU vs. NPU latency/accuracy breakdown across FP16, INT8, and INT4:
+
+```bash
+# Compare Standard NPU compiler vs. NPUW on the LLM component (FP16 / INT8 / INT4)
+uv run python scripts/deployment/benchmark_npu_and_npuw.py \
+  --mode npuw \
+  --fp16-dir ~/openvino_models/libero_full_direct_optimal \
+  --int8-dir ~/openvino_models/libero_full_direct_optimal_int8 \
+  --int4-dir ~/openvino_models/libero_full_direct_optimal_int4
+
+# Benchmark all 5 Separate-OV components individually on GPU and NPU
+uv run python scripts/deployment/benchmark_npu_and_npuw.py \
+  --mode all \
+  --fp16-dir ~/openvino_models/libero_full_direct_optimal \
+  --int8-dir ~/openvino_models/libero_full_direct_optimal_int8 \
+  --int4-dir ~/openvino_models/libero_full_direct_optimal_int4
+```
 
 ### LIBERO Trajectory Evaluation & Video Rendering
 Use `evaluate_and_render_libero_video.py` to evaluate PyTorch FP32, Separate-OV (GPU FP16/INT8/INT4, NPU FP16), and Hybrid (NPU Backbone + GPU DiT) on `demo_data/libero_demo` trajectories, save summary metrics to `/tmp/libero_demo_eval_summary.json`, and render an accuracy comparison MP4 (`../libero_demo_ov_accuracy.mp4`):
