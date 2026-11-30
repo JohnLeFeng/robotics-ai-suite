@@ -1,0 +1,718 @@
+From 7cd69d232635805049f8e6118fb69d0694a38ec1 Mon Sep 17 00:00:00 2001
+From: John Feng <john.feng@intel.com>
+Date: Tue, 1 Dec 2026 06:30:37 +0800
+Subject: [PATCH] Add NPU/NPUW and hybrid NPU+GPU evaluation support and
+ benchmark script
+
+Signed-off-by: John Feng <john.feng@intel.com>
+---
+ scripts/deployment/benchmark_npu_and_npuw.py | 414 +++++++++++++++++++
+ scripts/deployment/ov_n1d7_forward.py        | 141 +++++--
+ scripts/deployment/run_base_ov_inference.py  |  20 +
+ 3 files changed, 550 insertions(+), 25 deletions(-)
+ create mode 100644 scripts/deployment/benchmark_npu_and_npuw.py
+
+diff --git a/scripts/deployment/benchmark_npu_and_npuw.py b/scripts/deployment/benchmark_npu_and_npuw.py
+new file mode 100644
+index 0000000..682316a
+--- /dev/null
++++ b/scripts/deployment/benchmark_npu_and_npuw.py
+@@ -0,0 +1,414 @@
++#!/usr/bin/env python3
++# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
++# SPDX-License-Identifier: Apache-2.0
++
++"""Benchmark GR00T N1.7 OpenVINO components on Intel NPU / GPU and compare Standard NPU vs. NPUW for LLM.
++
++Usage examples:
++  # 1. Benchmark LLM component on NPU: Standard NPU compiler vs. NPUW across FP16, INT8, and INT4
++  python scripts/deployment/benchmark_npu_and_npuw.py \
++      --mode npuw \
++      --fp16-dir ~/openvino_models/libero_full_direct_optimal \
++      --int8-dir ~/openvino_models/libero_full_direct_optimal_int8 \
++      --int4-dir ~/openvino_models/libero_full_direct_optimal_int4
++
++  # 2. Benchmark all 5 Separate-OV components individually on NPU vs. GPU
++  python scripts/deployment/benchmark_npu_and_npuw.py \
++      --mode components \
++      --fp16-dir ~/openvino_models/libero_full_direct_optimal \
++      --int8-dir ~/openvino_models/libero_full_direct_optimal_int8 \
++      --int4-dir ~/openvino_models/libero_full_direct_optimal_int4
++
++  # 3. Run both component and NPUW benchmarks
++  python scripts/deployment/benchmark_npu_and_npuw.py \
++      --mode all \
++      --fp16-dir ~/openvino_models/libero_full_direct_optimal \
++      --int8-dir ~/openvino_models/libero_full_direct_optimal_int8 \
++      --int4-dir ~/openvino_models/libero_full_direct_optimal_int4
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import time
++from pathlib import Path
++from typing import Any
++
++import numpy as np
++import openvino as ov
++
++
++NPUW_CONFIG = {
++    "NPU_USE_NPUW": "YES",
++    "NPUW_DEVICES": "NPU",
++    "NPUW_FOLD": "YES",
++    "NPUW_CWAI": "YES",
++}
++
++
++def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
++    af = a.astype(np.float64).ravel()
++    bf = b.astype(np.float64).ravel()
++    denom = np.linalg.norm(af) * np.linalg.norm(bf)
++    if denom == 0.0:
++        return 1.0
++    return float(np.dot(af, bf) / denom)
++
++
++def _mae(a: np.ndarray, b: np.ndarray) -> float:
++    return float(np.mean(np.abs(a.astype(np.float64) - b.astype(np.float64))))
++
++
++def _detect_xml_for_component(model_dir: Path, component_name: str) -> Path | None:
++    for suffix in ("fp16_int8", "fp16_int4", "fp16", "fp32"):
++        candidate = model_dir / f"{component_name}_{suffix}.xml"
++        if candidate.exists():
++            return candidate
++    return None
++
++
++def _build_component_dummy_inputs(component_name: str, seq_len: int = 192, seed: int = 42) -> list[np.ndarray]:
++    rng = np.random.default_rng(seed)
++    if component_name == "vit":
++        return [rng.standard_normal((512, 1536), dtype=np.float32) * 0.1]
++    if component_name == "llm":
++        return [
++            rng.standard_normal((1, seq_len, 2048), dtype=np.float32) * 0.1,
++            np.broadcast_to(np.arange(seq_len, dtype=np.int64).reshape(1, 1, seq_len), (3, 1, seq_len)).copy(),
++            np.ones((1, seq_len), dtype=np.int64),
++            rng.standard_normal((1, seq_len, 2048), dtype=np.float32) * 0.05,
++            rng.standard_normal((1, seq_len, 2048), dtype=np.float32) * 0.05,
++            rng.standard_normal((1, seq_len, 2048), dtype=np.float32) * 0.05,
++        ]
++    if component_name == "vl_self_attention":
++        return [
++            rng.standard_normal((1, seq_len, 2048), dtype=np.float32) * 0.1,
++            np.ones((1, seq_len), dtype=np.int64),
++        ]
++    if component_name == "state_encoder":
++        return [
++            rng.standard_normal((1, 1, 132), dtype=np.float32) * 0.1,
++            np.array([0], dtype=np.int64),
++        ]
++    if component_name == "dit_fused":
++        return [
++            rng.standard_normal((1, 1, 1536), dtype=np.float32) * 0.1,
++            rng.standard_normal((1, seq_len, 2048), dtype=np.float32) * 0.1,
++            np.array([0], dtype=np.int64),
++            rng.standard_normal((1, 40, 132), dtype=np.float32) * 0.1,
++            np.ones((1, seq_len), dtype=bool),
++            np.ones((1, seq_len), dtype=bool),
++        ]
++    raise ValueError(f"Unsupported component name: {component_name}")
++
++
++def _reshape_and_compile(
++    core: ov.Core,
++    xml_path: Path,
++    inputs: list[np.ndarray],
++    device: str,
++    config: dict[str, Any] | None = None,
++):
++    model = core.read_model(str(xml_path))
++    if len(model.inputs) < len(inputs):
++        inputs = inputs[: len(model.inputs)]
++    shapes = {inp: list(arr.shape) for inp, arr in zip(model.inputs, inputs)}
++    model.reshape(shapes)
++    t0 = time.perf_counter()
++    if config:
++        compiled = core.compile_model(model, device, config)
++    else:
++        compiled = core.compile_model(model, device)
++    compile_s = time.perf_counter() - t0
++    return compiled, inputs, compile_s
++
++
++def _benchmark_compiled(
++    compiled,
++    inputs: list[np.ndarray],
++    num_warmup: int,
++    num_iters: int,
++) -> tuple[np.ndarray, float, float, float]:
++    out = None
++    for _ in range(num_warmup):
++        out = compiled(inputs)[0]
++    times_ms = []
++    for _ in range(num_iters):
++        t0 = time.perf_counter()
++        out = compiled(inputs)[0]
++        times_ms.append((time.perf_counter() - t0) * 1000.0)
++    return np.asarray(out), float(np.mean(times_ms)), float(np.min(times_ms)), float(np.max(times_ms))
++
++
++def run_npuw_benchmark(
++    core: ov.Core,
++    precision_dirs: list[tuple[str, Path]],
++    seq_len: int,
++    num_warmup: int,
++    num_iters: int,
++) -> list[dict[str, Any]]:
++    print("\n" + "=" * 105)
++    print("LLM Component on NPU: Standard NPU Compiler vs. NPUW (NPU_USE_NPUW=YES, FOLD=YES, CWAI=YES)")
++    print("=" * 105)
++    print(
++        f"{'Precision':<9} | {'Compiler Mode':<28} | {'Compile (s)':<11} | "
++        f"{'Mean (ms)':<10} | {'Min (ms)':<10} | {'Cos vs Standard':<15} | {'MAE vs Standard':<15}"
++    )
++    print("-" * 105)
++
++    inputs = _build_component_dummy_inputs("llm", seq_len=seq_len)
++    records: list[dict[str, Any]] = []
++
++    for prec_label, model_dir in precision_dirs:
++        xml_path = _detect_xml_for_component(model_dir, "llm")
++        if xml_path is None:
++            print(f"[SKIP] No llm_*.xml found in {model_dir}")
++            continue
++
++        compiled_std, used_inputs, comp_std_s = _reshape_and_compile(
++            core, xml_path, inputs, "NPU", config=None
++        )
++        out_std, mean_std, min_std, max_std = _benchmark_compiled(
++            compiled_std, used_inputs, num_warmup=num_warmup, num_iters=num_iters
++        )
++        print(
++            f"{prec_label:<9} | {'Standard NPU':<28} | {comp_std_s:<11.2f} | "
++            f"{mean_std:<10.2f} | {min_std:<10.2f} | {1.0:<15.6f} | {0.0:<15.6f}"
++        )
++        records.append(
++            {
++                "precision": prec_label,
++                "mode": "Standard NPU",
++                "xml_path": str(xml_path),
++                "compile_s": comp_std_s,
++                "mean_ms": mean_std,
++                "min_ms": min_std,
++                "max_ms": max_std,
++                "cosine_vs_standard": 1.0,
++                "mae_vs_standard": 0.0,
++            }
++        )
++        del compiled_std
++
++        compiled_npuw, used_inputs, comp_npuw_s = _reshape_and_compile(
++            core, xml_path, inputs, "NPU", config=NPUW_CONFIG
++        )
++        out_npuw, mean_npuw, min_npuw, max_npuw = _benchmark_compiled(
++            compiled_npuw, used_inputs, num_warmup=num_warmup, num_iters=num_iters
++        )
++        cos_val = _cosine_similarity(out_std, out_npuw)
++        mae_val = _mae(out_std, out_npuw)
++        print(
++            f"{prec_label:<9} | {'NPUW (FOLD=YES, CWAI=YES)':<28} | {comp_npuw_s:<11.2f} | "
++            f"{mean_npuw:<10.2f} | {min_npuw:<10.2f} | {cos_val:<15.6f} | {mae_val:<15.6f}"
++        )
++        records.append(
++            {
++                "precision": prec_label,
++                "mode": "NPUW (FOLD=YES, CWAI=YES)",
++                "xml_path": str(xml_path),
++                "compile_s": comp_npuw_s,
++                "mean_ms": mean_npuw,
++                "min_ms": min_npuw,
++                "max_ms": max_npuw,
++                "cosine_vs_standard": cos_val,
++                "mae_vs_standard": mae_val,
++            }
++        )
++        del compiled_npuw
++
++    print("=" * 105)
++    return records
++
++
++def run_components_benchmark(
++    core: ov.Core,
++    precision_dirs: list[tuple[str, Path]],
++    components: list[str],
++    devices: list[str],
++    seq_len: int,
++    num_warmup: int,
++    num_iters: int,
++) -> list[dict[str, Any]]:
++    print("\n" + "=" * 115)
++    print("Separate-OV Per-Component Benchmark (GPU vs. NPU)")
++    print("=" * 115)
++    print(
++        f"{'Component':<18} | {'Precision':<9} | {'Device':<8} | {'Compile (s)':<11} | "
++        f"{'Mean (ms)':<10} | {'Min (ms)':<10} | {'Cos vs CPU FP16':<15} | {'MAE vs CPU FP16':<15}"
++    )
++    print("-" * 115)
++
++    records: list[dict[str, Any]] = []
++    fp16_dir = precision_dirs[0][1] if precision_dirs else None
++
++    for comp_name in components:
++        raw_inputs = _build_component_dummy_inputs(comp_name, seq_len=seq_len)
++        ref_out = None
++        if fp16_dir is not None:
++            ref_xml = _detect_xml_for_component(fp16_dir, comp_name)
++            if ref_xml is not None:
++                comp_cpu, used_in, _ = _reshape_and_compile(core, ref_xml, raw_inputs, "CPU")
++                ref_out = np.asarray(comp_cpu(used_in)[0])
++                del comp_cpu
++
++        for prec_label, model_dir in precision_dirs:
++            xml_path = _detect_xml_for_component(model_dir, comp_name)
++            if xml_path is None:
++                continue
++            for dev in devices:
++                if dev not in core.available_devices:
++                    continue
++                compiled, used_inputs, compile_s = _reshape_and_compile(
++                    core, xml_path, raw_inputs, dev, config=None
++                )
++                out, mean_ms, min_ms, max_ms = _benchmark_compiled(
++                    compiled, used_inputs, num_warmup=num_warmup, num_iters=num_iters
++                )
++                cos_val = _cosine_similarity(ref_out, out) if ref_out is not None else 1.0
++                mae_val = _mae(ref_out, out) if ref_out is not None else 0.0
++                print(
++                    f"{comp_name:<18} | {prec_label:<9} | {dev:<8} | {compile_s:<11.2f} | "
++                    f"{mean_ms:<10.2f} | {min_ms:<10.2f} | {cos_val:<15.6f} | {mae_val:<15.6f}"
++                )
++                records.append(
++                    {
++                        "component": comp_name,
++                        "precision": prec_label,
++                        "device": dev,
++                        "xml_path": str(xml_path),
++                        "compile_s": compile_s,
++                        "mean_ms": mean_ms,
++                        "min_ms": min_ms,
++                        "max_ms": max_ms,
++                        "cosine_vs_cpu_fp16": cos_val,
++                        "mae_vs_cpu_fp16": mae_val,
++                    }
++                )
++                del compiled
++
++    print("=" * 115)
++    return records
++
++
++def build_parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description="Benchmark GR00T N1.7 OpenVINO components on Intel NPU / GPU and compare Standard NPU vs. NPUW",
++        formatter_class=argparse.RawTextHelpFormatter,
++    )
++    parser.add_argument(
++        "--mode",
++        type=str,
++        default="npuw",
++        choices=["npuw", "components", "all"],
++        help="Benchmark mode: 'npuw' (LLM Standard NPU vs NPUW), 'components' (all 5 components on GPU/NPU), or 'all'",
++    )
++    parser.add_argument(
++        "--fp16-dir",
++        type=str,
++        default=str(Path.home() / "openvino_models" / "libero_full_direct_optimal"),
++        help="Path to Separate-OV FP16 model directory",
++    )
++    parser.add_argument(
++        "--int8-dir",
++        type=str,
++        default=str(Path.home() / "openvino_models" / "libero_full_direct_optimal_int8"),
++        help="Optional path to Separate-OV INT8 model directory",
++    )
++    parser.add_argument(
++        "--int4-dir",
++        type=str,
++        default=str(Path.home() / "openvino_models" / "libero_full_direct_optimal_int4"),
++        help="Optional path to Separate-OV INT4 model directory",
++    )
++    parser.add_argument(
++        "--components",
++        type=str,
++        nargs="+",
++        default=["state_encoder", "vl_self_attention", "llm", "vit", "dit_fused"],
++        help="Components to benchmark in 'components' mode",
++    )
++    parser.add_argument(
++        "--devices",
++        type=str,
++        nargs="+",
++        default=["GPU", "NPU"],
++        help="Devices to benchmark in 'components' mode (default: GPU NPU)",
++    )
++    parser.add_argument(
++        "--seq-len",
++        type=int,
++        default=192,
++        help="Static sequence length for LLM / VL Self-Attention / DiT (default: 192 for LIBERO)",
++    )
++    parser.add_argument("--num-warmup", type=int, default=3, help="Warmup iterations per model")
++    parser.add_argument("--num-iters", type=int, default=10, help="Timed iterations per model")
++    parser.add_argument(
++        "--output-json",
++        type=str,
++        default=None,
++        help="Optional path to save JSON benchmark results",
++    )
++    return parser
++
++
++def main() -> None:
++    args = build_parser().parse_args()
++    core = ov.Core()
++    print(f"OpenVINO version: {ov.__version__}")
++    print(f"Available devices: {core.available_devices}")
++    for dev in ("GPU", "NPU", "CPU"):
++        if dev in core.available_devices:
++            try:
++                print(f"  {dev}: {core.get_property(dev, 'FULL_DEVICE_NAME')}")
++            except RuntimeError:
++                pass
++
++    precision_dirs: list[tuple[str, Path]] = []
++    for label, raw_dir in [("FP16", args.fp16_dir), ("INT8", args.int8_dir), ("INT4", args.int4_dir)]:
++        if raw_dir:
++            p = Path(raw_dir).expanduser().resolve()
++            if p.is_dir():
++                precision_dirs.append((label, p))
++
++    if not precision_dirs:
++        raise FileNotFoundError("No valid model directories found. Pass --fp16-dir / --int8-dir / --int4-dir.")
++
++    summary: dict[str, Any] = {
++        "openvino_version": ov.__version__,
++        "available_devices": core.available_devices,
++    }
++
++    if args.mode in ("npuw", "all"):
++        if "NPU" not in core.available_devices:
++            raise RuntimeError("NPU device is not available on this machine.")
++        summary["npuw_llm_benchmark"] = run_npuw_benchmark(
++            core,
++            precision_dirs=precision_dirs,
++            seq_len=args.seq_len,
++            num_warmup=args.num_warmup,
++            num_iters=args.num_iters,
++        )
++
++    if args.mode in ("components", "all"):
++        summary["component_benchmark"] = run_components_benchmark(
++            core,
++            precision_dirs=precision_dirs,
++            components=args.components,
++            devices=[d.upper() for d in args.devices],
++            seq_len=args.seq_len,
++            num_warmup=args.num_warmup,
++            num_iters=args.num_iters,
++        )
++
++    if args.output_json:
++        out_path = Path(args.output_json).expanduser().resolve()
++        out_path.parent.mkdir(parents=True, exist_ok=True)
++        with open(out_path, "w") as f:
++            json.dump(summary, f, indent=2)
++        print(f"\nSaved benchmark summary to {out_path}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/deployment/ov_n1d7_forward.py b/scripts/deployment/ov_n1d7_forward.py
+index 5161543..674e8f8 100644
+--- a/scripts/deployment/ov_n1d7_forward.py
++++ b/scripts/deployment/ov_n1d7_forward.py
+@@ -119,24 +119,31 @@ class _LazyStaticReshapeModel:
+     static-shape compiled model directly.
+     """
+ 
+-    def __init__(self, core, ov_model, component_name: str, device: str):
++    def __init__(self, core, ov_model, component_name: str, device: str, compile_config: dict | None = None):
+         self._core = core
+         self._ov_model = ov_model
+         self._component_name = component_name
+         self._device = device
++        self._compile_config = compile_config
+         self._compiled = None
+ 
+     def _ensure_compiled(self, shapes: dict[str, list[int]]) -> None:
+         if self._compiled is not None:
+             return
+         logger.info(
+-            "  [static] reshaping %s to %s and compiling on %s",
++            "  [static] reshaping %s to %s and compiling on %s (config=%s)",
+             self._component_name,
+             shapes,
+             self._device,
++            self._compile_config,
+         )
+         self._ov_model.reshape(shapes)
+-        self._compiled = self._core.compile_model(self._ov_model, device_name=self._device)
++        if self._compile_config:
++            self._compiled = self._core.compile_model(
++                self._ov_model, device_name=self._device, config=self._compile_config
++            )
++        else:
++            self._compiled = self._core.compile_model(self._ov_model, device_name=self._device)
+ 
+     def _shapes_from_inputs(self, inputs) -> dict[str, list[int]]:
+         result: dict[str, list[int]] = {}
+@@ -188,21 +195,57 @@ class _LazyStaticReshapeModel:
+ 
+ def _load_compiled_model(
+     core, ov_model_path: Path, component_name: str, precision_suffix: str, device: str,
+-    static_shape: bool = False,
++    static_shape: bool = False, compile_config: dict | None = None,
+ ):
+     model_path = ov_model_path / f"{component_name}_{precision_suffix}.xml"
+     if not model_path.exists():
+         raise FileNotFoundError(f"Expected model file not found: {model_path}")
+     model = core.read_model(str(model_path))
+-    return _compile_or_lazy(core, model, component_name, device, static_shape=static_shape)
++    return _compile_or_lazy(
++        core, model, component_name, device, static_shape=static_shape, compile_config=compile_config
++    )
+ 
+ 
+-def _compile_or_lazy(core, ov_model, component_name: str, device: str, static_shape: bool = False):
++def _compile_or_lazy(
++    core, ov_model, component_name: str, device: str, static_shape: bool = False, compile_config: dict | None = None
++):
+     if static_shape:
+-        return _LazyStaticReshapeModel(core, ov_model, component_name, device)
++        return _LazyStaticReshapeModel(
++            core, ov_model, component_name, device, compile_config=compile_config
++        )
++    if compile_config:
++        return core.compile_model(ov_model, device_name=device, config=compile_config)
+     return core.compile_model(ov_model, device_name=device)
+ 
+ 
++def _resolve_component_device_and_config(
++    component_name: str,
++    default_device: str,
++    hybrid_npu_gpu: bool = False,
++    npuw: bool = False,
++    component_devices: dict[str, str] | None = None,
++) -> tuple[str, dict | None]:
++    if component_devices and component_name in component_devices:
++        comp_device = component_devices[component_name].upper()
++    elif hybrid_npu_gpu:
++        if component_name in ("vit", "llm", "vl_self_attention", "state_encoder"):
++            comp_device = "NPU"
++        else:
++            comp_device = "GPU"
++    else:
++        comp_device = default_device.upper()
++
++    compile_config = None
++    if npuw and comp_device == "NPU" and component_name == "llm":
++        compile_config = {
++            "NPU_USE_NPUW": "YES",
++            "NPUW_DEVICES": "NPU",
++            "NPUW_FOLD": "YES",
++            "NPUW_CWAI": "YES",
++        }
++    return comp_device, compile_config
++
++
+ def _resolve_backbone_masks(backbone_output, batch_size: int, seq_len: int, device):
+     image_mask = backbone_output.get("image_mask")
+     backbone_mask = backbone_output.get("backbone_attention_mask")
+@@ -959,7 +1002,16 @@ def setup_openvino_models_n1d7(policy, ov_model_path, device="GPU", use_fused_di
+     print(f"  All forward() calls now use OpenVINO inference on {device}")
+ 
+ 
+-def setup_openvino_models_n1d7_full(policy, ov_model_path, device="GPU", use_fused_dit=False, static_shape=False):
++def setup_openvino_models_n1d7_full(
++    policy,
++    ov_model_path,
++    device="GPU",
++    use_fused_dit=False,
++    static_shape=False,
++    hybrid_npu_gpu=False,
++    npuw=False,
++    component_devices: dict[str, str] | None = None,
++):
+     ov_model_path = Path(ov_model_path)
+     print("[OpenVINO Full Setup] Deleting PyTorch models to save memory...")
+     if hasattr(policy.model.backbone.model.model, "visual"):
+@@ -1020,7 +1072,12 @@ def setup_openvino_models_n1d7_full(policy, ov_model_path, device="GPU", use_fus
+ 
+     use_fused_dit = _should_use_fused_dit(ov_model_path, precision_suffix, use_fused_dit)
+ 
+-    if device.upper() == "GPU":
++    uses_gpu = (
++        device.upper() == "GPU"
++        or hybrid_npu_gpu
++        or (component_devices is not None and any(d.upper() == "GPU" for d in component_devices.values()))
++    )
++    if uses_gpu:
+         if "GPU" in available_devices:
+             gpu_properties = {"CACHE_DIR": str(cache_dir), "PERFORMANCE_HINT": "LATENCY", "NUM_STREAMS": "1"}
+             if precision_suffix in ["fp16_int8", "fp16_int4"]:
+@@ -1044,40 +1101,45 @@ def setup_openvino_models_n1d7_full(policy, ov_model_path, device="GPU", use_fus
+             core.set_property("CPU", {**cpu_properties, hints.inference_precision: model_precision})
+             print(f"  CPU inference precision: {precision_suffix.upper()}")
+ 
++    def _compile_component(comp_name: str):
++        comp_dev, comp_cfg = _resolve_component_device_and_config(
++            comp_name,
++            default_device=device,
++            hybrid_npu_gpu=hybrid_npu_gpu,
++            npuw=npuw,
++            component_devices=component_devices,
++        )
++        comp_model = core.read_model(str(ov_model_path / f"{comp_name}_{precision_suffix}.xml"))
++        return _compile_or_lazy(
++            core, comp_model, comp_name, comp_dev, static_shape=static_shape, compile_config=comp_cfg
++        )
++
+     print("  Loading ViT...")
+-    vit_model = core.read_model(str(ov_model_path / f"vit_{precision_suffix}.xml"))
+-    policy.model.backbone.vit_ov_model = _compile_or_lazy(core, vit_model, "vit", device, static_shape=static_shape)
++    policy.model.backbone.vit_ov_model = _compile_component("vit")
+     print(f"    ViT running on: {policy.model.backbone.vit_ov_model.get_property('EXECUTION_DEVICES')}")
+     print("  Loading LLM...")
+-    llm_model = core.read_model(str(ov_model_path / f"llm_{precision_suffix}.xml"))
+-    policy.model.backbone.llm_ov_model = _compile_or_lazy(core, llm_model, "llm", device, static_shape=static_shape)
++    policy.model.backbone.llm_ov_model = _compile_component("llm")
+     print(f"    LLM running on: {policy.model.backbone.llm_ov_model.get_property('EXECUTION_DEVICES')}")
+     print("  Loading VL Self-Attention...")
+-    vl_model = core.read_model(str(ov_model_path / f"vl_self_attention_{precision_suffix}.xml"))
+-    policy.model.backbone.vl_self_attention_ov_model = _compile_or_lazy(core, vl_model, "vl_self_attention", device, static_shape=static_shape)
++    policy.model.backbone.vl_self_attention_ov_model = _compile_component("vl_self_attention")
+     print(f"    VL Self-Attn running on: {policy.model.backbone.vl_self_attention_ov_model.get_property('EXECUTION_DEVICES')}")
+     print("  Loading State Encoder...")
+-    state_enc_model = core.read_model(str(ov_model_path / f"state_encoder_{precision_suffix}.xml"))
+-    policy.model.action_head.state_encoder_ov_model = _compile_or_lazy(core, state_enc_model, "state_encoder", device, static_shape=static_shape)
++    policy.model.action_head.state_encoder_ov_model = _compile_component("state_encoder")
+     print(f"    State Encoder running on: {policy.model.action_head.state_encoder_ov_model.get_property('EXECUTION_DEVICES')}")
+ 
+     if use_fused_dit:
+         print("  Loading Fused DiT...")
+-        dit_fused_model = core.read_model(str(ov_model_path / f"dit_fused_{precision_suffix}.xml"))
+-        policy.model.action_head.dit_fused_ov_model = _compile_or_lazy(core, dit_fused_model, "dit_fused", device, static_shape=static_shape)
++        policy.model.action_head.dit_fused_ov_model = _compile_component("dit_fused")
+         print(f"    Fused DiT running on: {policy.model.action_head.dit_fused_ov_model.get_property('EXECUTION_DEVICES')}")
+     else:
+         print("  Loading Action Encoder...")
+-        action_enc_model = core.read_model(str(ov_model_path / f"action_encoder_{precision_suffix}.xml"))
+-        policy.model.action_head.action_encoder_ov_model = _compile_or_lazy(core, action_enc_model, "action_encoder", device, static_shape=static_shape)
++        policy.model.action_head.action_encoder_ov_model = _compile_component("action_encoder")
+         print(f"    Action Encoder running on: {policy.model.action_head.action_encoder_ov_model.get_property('EXECUTION_DEVICES')}")
+         print("  Loading DiT...")
+-        dit_model = core.read_model(str(ov_model_path / f"dit_{precision_suffix}.xml"))
+-        policy.model.action_head.dit_ov_model = _compile_or_lazy(core, dit_model, "dit", device, static_shape=static_shape)
++        policy.model.action_head.dit_ov_model = _compile_component("dit")
+         print(f"    DiT running on: {policy.model.action_head.dit_ov_model.get_property('EXECUTION_DEVICES')}")
+         print("  Loading Action Decoder...")
+-        action_dec_model = core.read_model(str(ov_model_path / f"action_decoder_{precision_suffix}.xml"))
+-        policy.model.action_head.action_decoder_ov_model = _compile_or_lazy(core, action_dec_model, "action_decoder", device, static_shape=static_shape)
++        policy.model.action_head.action_decoder_ov_model = _compile_component("action_decoder")
+         print(f"    Action Decoder running on: {policy.model.action_head.action_decoder_ov_model.get_property('EXECUTION_DEVICES')}")
+ 
+     print("✓ All OpenVINO models loaded")
+@@ -1447,11 +1509,37 @@ def add_common_arguments(
+     return parser
+ 
+ 
++def _parse_component_devices(raw_mapping: str | None) -> dict[str, str] | None:
++    if not raw_mapping:
++        return None
++    mapping: dict[str, str] = {}
++    for entry in raw_mapping.split(","):
++        entry = entry.strip()
++        if not entry:
++            continue
++        if "=" not in entry:
++            raise ValueError(
++                f"Invalid --component-devices entry '{entry}'. Expected format like 'vit=NPU,llm=NPU,dit_fused=GPU'."
++            )
++        comp, dev = entry.split("=", 1)
++        mapping[comp.strip()] = dev.strip().upper()
++    return mapping
++
++
+ def _setup_openvino_policy(args: argparse.Namespace, policy: Gr00tPolicy) -> None:
+     logger.info("\nSetting up OpenVINO models...")
+     static_shape = getattr(args, "static_shape", False)
++    hybrid_npu_gpu = getattr(args, "hybrid_npu_gpu", False)
++    npuw = getattr(args, "npuw", False)
++    component_devices = _parse_component_devices(getattr(args, "component_devices", None))
+     if static_shape:
+         logger.info("  Static shape mode enabled (reshape on first inference call)")
++    if hybrid_npu_gpu:
++        logger.info("  Hybrid NPU+GPU mode enabled (vit, llm, vl_self_attention, state_encoder on NPU; DiT on GPU)")
++    if npuw:
++        logger.info("  NPUW mode enabled for LLM on NPU (NPU_USE_NPUW=YES, NPUW_DEVICES=NPU, NPUW_FOLD=YES, NPUW_CWAI=YES)")
++    if component_devices:
++        logger.info("  Custom component device placement: %s", component_devices)
+     if args.full_ov:
+         if args.force_fp32:
+             logger.info("  Using FP32-forced full loader")
+@@ -1470,6 +1558,9 @@ def _setup_openvino_policy(args: argparse.Namespace, policy: Gr00tPolicy) -> Non
+                 device=args.device,
+                 use_fused_dit=args.use_fused_dit,
+                 static_shape=static_shape,
++                hybrid_npu_gpu=hybrid_npu_gpu,
++                npuw=npuw,
++                component_devices=component_devices,
+             )
+     else:
+         logger.info("  Using auto-detected precision partial loader")
+diff --git a/scripts/deployment/run_base_ov_inference.py b/scripts/deployment/run_base_ov_inference.py
+index 864fb30..109768e 100644
+--- a/scripts/deployment/run_base_ov_inference.py
++++ b/scripts/deployment/run_base_ov_inference.py
+@@ -428,6 +428,22 @@ def build_parser() -> argparse.ArgumentParser:
+         action="store_true",
+         help="Reshape each OV component to static shapes captured from the first inference call before compilation",
+     )
++    parser.add_argument(
++        "--hybrid-npu-gpu",
++        action="store_true",
++        help="Place Backbone + State Encoder (vit, llm, vl_self_attention, state_encoder) on NPU and DiT on GPU",
++    )
++    parser.add_argument(
++        "--npuw",
++        action="store_true",
++        help="Compile the LLM component on NPU with NPUW graph folding (NPU_USE_NPUW=YES, NPUW_DEVICES=NPU, NPUW_FOLD=YES, NPUW_CWAI=YES)",
++    )
++    parser.add_argument(
++        "--component-devices",
++        type=str,
++        default=None,
++        help="Optional per-component device override, e.g. 'vit=NPU,llm=NPU,vl_self_attention=NPU,state_encoder=NPU,dit_fused=GPU'",
++    )
+     parser.add_argument(
+         "--num-threads",
+         type=int,
+@@ -488,6 +504,10 @@ def main() -> None:
+     logger.info(f"OpenVINO models: {args.ov_model_dir}")
+     logger.info(f"Embodiment tag: {args.embodiment_tag}")
+     logger.info(f"Device: {args.device}")
++    logger.info(f"Hybrid NPU+GPU: {args.hybrid_npu_gpu}")
++    logger.info(f"NPUW for LLM: {args.npuw}")
++    if args.component_devices:
++        logger.info(f"Component devices: {args.component_devices}")
+     logger.info(f"Full OV: {args.full_ov}")
+     logger.info(f"Fused DiT: {args.use_fused_dit}")
+     logger.info(f"Num samples: {args.num_samples}")
+-- 
+2.43.0
+
