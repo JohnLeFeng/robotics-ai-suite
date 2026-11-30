@@ -109,6 +109,36 @@ uv run python scripts/deployment/export_ov_n1d7.py \
   --llm-lang-tokens 64
 ```
 
+### Quantize OpenVINO IR Models (INT8 / INT4)
+Use `scripts/deployment/quantize_ov_n1d7.py` to apply NNCF weight compression (INT8 and/or INT4) to exported FP16 OpenVINO IR models. It supports both **Single-OV** and **Separate-OV** (split-component) directory layouts.
+
+**Arguments:**
+- `--input-dir`: directory containing exported FP16/FP32 OpenVINO IR model(s)
+- `--output-dir`: optional; output directory for quantized model(s) (defaults to `<input-dir>_<precision>`; when `--precision both` is used, `_int8` and `_int4` suffixes are appended)
+- `--layout`: optional; `auto` (default), `separate`, or `single`
+- `--precision`: weight compression mode: `int8` (`int8_asym`), `int8_sym`, `int4` (`int4_sym`), `int4_asym`, or `both`
+- `--components`: optional (separate layout only); list of component names to quantize (e.g. `vit`, `llm`, `vl_self_attention`, `state_encoder`, `action_encoder`, `dit`, `dit_fused`, `action_decoder`); unselected components are copied as FP16/FP32
+- `--group-size`: channel group size for INT4 quantization (default: `128`)
+- `--ratio`: ratio of layers compressed to INT4 vs backup precision (default: `1.0`)
+- `--verify`: optional; run an OpenVINO accuracy check (quantized IR vs source IR) after compression
+- `--verify-device`: optional; OpenVINO device for `--verify` (default: `CPU`)
+
+Examples (`uv`):
+```bash
+# Quantize Separate-OV models to both INT8 and INT4 with accuracy verification
+uv run python scripts/deployment/quantize_ov_n1d7.py \
+  --input-dir ~/openvino_models/libero_full_direct_optimal \
+  --precision both \
+  --verify
+
+# Quantize Single-OV model to INT8 only
+uv run python scripts/deployment/quantize_ov_n1d7.py \
+  --input-dir ~/openvino_models/libero_single_direct_ov_optimal \
+  --output-dir ~/openvino_models/libero_single_int8 \
+  --precision int8 \
+  --verify
+```
+
 ## Run Pipeline
 ### Inference Benchmarking
 Run the `run_base_single_ov_inference.py` script to benchmark the single-OV policy inference pipeline, which includes preprocessing, model inference, and postprocessing.
@@ -125,6 +155,9 @@ uv run python scripts/deployment/run_base_single_ov_inference.py \
 **Arguments:**
 - `--ov-model-dir`: directory containing exactly one merged single-OV XML model
 - `--embodiment-tag LIBERO_PANDA`: embodiment configuration to use for dummy input generation and inference
+- `--dataset-path`: optional; path to a LeRobot dataset (e.g., `demo_data/libero_demo`) to evaluate on a real sample instead of dummy input
+- `--traj-idx`: optional; trajectory index to load when `--dataset-path` is provided (default: `0`)
+- `--video-backend`: optional; video decoding backend when `--dataset-path` is provided (`decord`, `torchvision_av`, or `torchcodec`, default: `torchcodec`)
 - `--num-samples`: optional; number of timed inference iterations, default `10`
 - `--device GPU`: run OpenVINO inference on the GPU plugin
 - `--static-shape`: optional; reshape the single OpenVINO model to the actual input shapes before compilation
@@ -142,11 +175,39 @@ uv run python scripts/deployment/run_base_ov_inference.py \
   --full-ov
 ```
 
+To evaluate on a real LeRobot dataset sample and compare the Separate-OV output against the original PyTorch model (`cosine`, `MAE`, `MSE`, `max_abs`):
+```bash
+uv run python scripts/deployment/run_base_ov_inference.py \
+  --model-path checkpoints/GR00T-N1.7-LIBERO/libero_10/ \
+  --dataset-path demo_data/libero_demo/ \
+  --traj-idx 0 \
+  --ov-model-dir ~/openvino_models/libero_full_direct_optimal \
+  --embodiment-tag LIBERO_PANDA \
+  --device GPU \
+  --static-shape \
+  --use-fused-dit \
+  --full-ov \
+  --verify-pytorch
+```
+
 **Arguments:**
 - `--ov-model-dir`: directory containing the exported multi-component OpenVINO IR files
 - `--embodiment-tag LIBERO_PANDA`: embodiment configuration to use for dummy input generation and inference
+- `--dataset-path`: optional; path to a LeRobot dataset (e.g., `demo_data/libero_demo`) to evaluate on a real sample instead of dummy input
+- `--traj-idx`: optional; trajectory index to load when `--dataset-path` is provided (default: `0`)
+- `--video-backend`: optional; video decoding backend when `--dataset-path` is provided (`decord`, `torchvision_av`, or `torchcodec`, default: `torchcodec`)
+- `--verify-pytorch`: optional; run an extra comparison between Separate-OV output and the original PyTorch model output (requires `--model-path` with PyTorch weights)
 - `--num-samples 10`: run 10 timed inference iterations
 - `--device GPU`: run OpenVINO inference on the GPU plugin
 - `--static-shape`: optional; reshape each OV component to static shapes captured from the first inference call before compilation
 - `--use-fused-dit`: optional; use the fused DiT IR when `dit_fused_*.xml` is present. If it is missing, the runtime falls back to the non-fused 3-component action-head path when those files are available
 - `--full-ov`: enable the full OpenVINO path for ViT, LLM, VL self-attention, and action head
+
+### LIBERO Trajectory Evaluation & Video Rendering
+Use `evaluate_and_render_libero_video.py` to evaluate PyTorch FP32, Separate-OV (GPU FP16/INT8/INT4, NPU FP16), and Hybrid (NPU Backbone + GPU DiT) on `demo_data/libero_demo` trajectories, save summary metrics to `/tmp/libero_demo_eval_summary.json`, and render an accuracy comparison MP4 (`../libero_demo_ov_accuracy.mp4`):
+
+```bash
+uv run python evaluate_and_render_libero_video.py
+```
+
+> **Note:** For LIBERO closed-loop simulation setup (`gr00t/eval/sim/LIBERO/setup_libero.sh`), `mujoco==2.3.7` is pinned in the setup script.
